@@ -19,6 +19,9 @@ import { openRoom, randomToken } from './net.js';
 
 export const SEATS = [0, 1, 2, 3, 4];
 export const TURN_MS = 45000;
+// 收到「牌已定型」后统一等这么久再开始发牌演出，给各客户端留出建牌局的时间。
+// 用「本地收到消息后再加固定延迟」而不是绝对时间戳，避免手机之间系统时钟偏差。
+export const DEAL_DELAY_MS = 600;
 
 const DEFAULT_SETTINGS = { startStack: 2000, smallBlind: 10, bigBlind: 20, ante: 0 };
 
@@ -61,6 +64,7 @@ export class OnlineSession {
     this.earlyMsgs = [];            // 本手牌建立前收到的动作/摊牌/种子
     this.preDeal = null;            // 盲注直接全下时的特殊发牌流程
     this.lastSettled = null;        // 协调者确认「这批牌已定型」的标记
+    this.dealStartAt = 0;           // 本地计算的发牌演出开始时间，不是跨设备时间戳
     this.revealEntries = new Map();
     this.revealedSeats = new Set();
     this.myRevealSent = false;
@@ -394,6 +398,7 @@ export class OnlineSession {
     this.earlyMsgs = [];
     this.preDeal = null;
     this.lastSettled = null;
+    this.dealStartAt = 0;
     this.revealEntries.clear();
     this.revealedSeats.clear();
     this.myRevealSent = false;
@@ -433,8 +438,11 @@ export class OnlineSession {
     this.node.onSettled = () => {
       // 先宣布这批牌已经定型（包括重复牌重发），客户端收到后才把牌写进引擎
       this.lastSettled = { rounds: Object.fromEntries(this.node.rounds) };
-      this.broadcast({ t: 'dealSettled', handNo: this.handNo, rounds: this.lastSettled.rounds });
-      this.broadcast({ t: 'holeReady', handNo: this.handNo });
+      this.dealStartAt = Date.now() + DEAL_DELAY_MS;
+      this.broadcast({
+        t: 'dealSettled', handNo: this.handNo, rounds: this.lastSettled.rounds, dealInMs: DEAL_DELAY_MS,
+      });
+      this.broadcast({ t: 'holeReady', handNo: this.handNo, dealInMs: DEAL_DELAY_MS });
       this.finishDeal();
     };
 
@@ -452,12 +460,21 @@ export class OnlineSession {
 
   onHoleReadyMsg(msg) {
     if (msg.handNo !== this.handNo) return;
+    if (!this.dealStartAt) this.dealStartAt = Date.now() + this.dealDelayFrom(msg);
     if (this.hand) return;
     this.finishDeal();
   }
 
+  /** 对手发来的「延迟多久开始发牌」；异常值兜底成默认 600ms */
+  dealDelayFrom(msg) {
+    const n = Number(msg && msg.dealInMs);
+    if (!Number.isFinite(n)) return DEAL_DELAY_MS;
+    return Math.min(3000, Math.max(0, n));
+  }
+
   onDealSettled(msg) {
     if (msg.handNo !== this.handNo) return;
+    if (!this.dealStartAt) this.dealStartAt = Date.now() + this.dealDelayFrom(msg);
     if (msg.rounds && typeof msg.rounds === 'object') {
       this.lastSettled = { rounds: { ...msg.rounds } };
     }
@@ -601,6 +618,13 @@ export class OnlineSession {
     this.game.mode = 'online';
     this.game.online = this;
     this.game.settings = { ...this.game.settings, ...this.settings };
+    if (!this.dealStartAt) this.dealStartAt = Date.now() + DEAL_DELAY_MS;
+
+    // 先启动演出，再补早期动作：这样早期动作里的 scheduleTurn 会排到演出结束之后。
+    this.game.beginPresentation({
+      dealAt: this.dealStartAt,
+      onDone: () => this.scheduleTurn(),
+    });
 
     // 补上牌局建好之前收到的动作/摊牌/种子
     const early = this.earlyMsgs;
@@ -621,8 +645,6 @@ export class OnlineSession {
     }
 
     this.onChangeNow();
-    this.game.render();
-    this.scheduleTurn();
   }
 
   // ---------- 动作 ----------
@@ -834,7 +856,8 @@ export class OnlineSession {
       this.onChangeNow();
     } else {
       this.game.render();
-      this.scheduleTurn();
+      // 公共牌正在逐张翻、或者底牌还在发时，先别开始行动倒计时
+      this.game.whenPresented(() => this.scheduleTurn());
     }
   }
 
@@ -990,6 +1013,8 @@ export class OnlineSession {
     clearTimeout(this.turnTimer);
     clearTimeout(this.leaveAbortTimer);
     this.clearStall();
+    // 掉线不继续演发牌/翻牌，直接显示作废和退款
+    if (this.game) this.game.skipPresentation();
     this.pending = null;
     this.actQueue.clear();
     this.preDeal = null;
