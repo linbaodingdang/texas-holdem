@@ -9,18 +9,21 @@
 // 断线策略：一手牌里只要有人掉线，就由新房主宣布本手作废、筹码退回，
 // 等大家回到大厅状态后再开下一手。这样不会出现"少一个人的洗牌链"。
 
-import { Hand } from './engine.js?v=20261128c';
+import { Hand } from './engine.js?v=20261128d';
 import {
   ShuffleNode, cardPlanForOrder, commitmentOf, verifyDeal,
   bytesToHex, hexToBytes,
-} from './shuffle.js?v=20261128c';
-import { sha256Hex } from './sha256.js?v=20261128c';
-import { openRoom, randomToken } from './net.js?v=20261128c';
-import { EMOJI_IDS, TAUNT_IDS } from './interact.js?v=20261128c';
+} from './shuffle.js?v=20261128d';
+import { sha256Hex } from './sha256.js?v=20261128d';
+import { openRoom, randomToken } from './net.js?v=20261128d';
+import { EMOJI_IDS, TAUNT_IDS } from './interact.js?v=20261128d';
 
 export const SEATS = [0, 1, 2, 3, 4];
 export const TURN_MS = 45000;
 export const SWAP_MS = 40000;
+// 开局前等所有人两两直连（P2P 网状连接）建好，避免三/五人桌有人漏收洗牌消息。
+// 连接通常在 1 秒内建好；超时就让房主重试，而不是卡在“正在多人洗牌”。
+export const PREPARE_MS = 15000;
 // 收到「牌已定型」后统一等这么久再开始发牌演出，给各客户端留出建牌局的时间。
 // 用「本地收到消息后再加固定延迟」而不是绝对时间戳，避免手机之间系统时钟偏差。
 export const DEAL_DELAY_MS = 600;
@@ -59,6 +62,7 @@ export class OnlineSession {
     this.activeSeats = [];
     this.participants = [];
     this.node = null;
+    this.prepare = null;            // 开局前的「全员网络就绪」握手
     this.pending = null;
     this.actQueue = new Map();
     this.actionSeq = 0;
@@ -308,6 +312,9 @@ export class OnlineSession {
       case 'hello': return this.onHello(msg, peerId);
       case 'lobby': return this.applyLobby(msg);
       case 'start': return this.onStart(msg);
+      case 'prepare': return this.onPrepareMsg(msg);
+      case 'ready': return this.onReadyMsg(msg);
+      case 'prepareAbort': return this.onPrepareAbort(msg);
       case 'handStart': return this.onHandStart(msg);
       case 'holeReady': return this.onHoleReadyMsg(msg);
       case 'dealSettled': return this.onDealSettled(msg);
@@ -401,12 +408,10 @@ export class OnlineSession {
       return;
     }
     const participants = this.seats.filter((s) => s.clientId && s.online).map((s) => s.seat);
-    this.handNo += 1;
     const dealerSeat = this.nextDealer(active);
-    this.dealerSeat = dealerSeat;
     const msg = {
       t: 'handStart',
-      handNo: this.handNo,
+      handNo: this.handNo + 1,
       handId: randomToken(16),
       dealerSeat,
       active,
@@ -414,8 +419,142 @@ export class OnlineSession {
       stacks: { ...this.stacks },
       settings: { ...this.settings },
     };
-    this.broadcast(msg);
-    this.onHandStart(msg);
+    // 不直接发 handStart：先让每个人确认自己和所有参与者都已直连，
+    // 否则洗牌置换的某一步消息会在连接建好前丢掉，牌桌永远停在“正在多人洗牌”。
+    this.startPrepare(msg);
+  }
+
+  // ---------- 开局前的网络就绪握手 ----------
+
+  clearPrepare() {
+    if (!this.prepare) return;
+    clearTimeout(this.prepare.poll);
+    clearTimeout(this.prepare.timer);
+    this.prepare = null;
+  }
+
+  startPrepare(msg) {
+    this.clearPrepare();
+    this.prepare = {
+      msg,
+      handNo: msg.handNo,
+      handId: msg.handId,
+      participants: [...new Set(msg.participants)].sort((a, b) => a - b),
+      ready: new Set(),
+      sentReady: false,
+      started: false,
+      startedAt: Date.now(),
+      poll: null,
+      timer: null,
+    };
+    this.broadcast({
+      t: 'prepare',
+      handNo: msg.handNo,
+      handId: msg.handId,
+      participants: this.prepare.participants,
+    });
+    this.checkPrepare();
+  }
+
+  onPrepareMsg(msg) {
+    if (this.closed || this.mySeat == null) return;
+    if (!Number.isInteger(msg.handNo) || typeof msg.handId !== 'string') return;
+    if (!Array.isArray(msg.participants)) return;
+    const participants = [...new Set(msg.participants)];
+    if (!participants.length || participants.some((s) => !Number.isInteger(s) || s < 0 || s >= SEATS.length)) return;
+    if (!participants.includes(this.mySeat)) return;
+
+    // 同一手重复收到 prepare：把就绪回执再补发一次，防止上一份丢失。
+    if (this.prepare && this.prepare.handId === msg.handId) {
+      if (this.prepare.sentReady) {
+        this.broadcast({ t: 'ready', handNo: this.prepare.handNo, handId: this.prepare.handId, seat: this.mySeat });
+        if (this.isAdmin) this.onReadyMsg({ handNo: this.prepare.handNo, handId: this.prepare.handId, seat: this.mySeat });
+      }
+      return;
+    }
+    if (msg.handNo <= this.handNo) return;
+    if (this.hand && !this.hand.complete) return;
+
+    this.clearPrepare();
+    this.prepare = {
+      msg: null,
+      handNo: msg.handNo,
+      handId: msg.handId,
+      participants: participants.sort((a, b) => a - b),
+      ready: new Set(),
+      sentReady: false,
+      started: false,
+      startedAt: Date.now(),
+      poll: null,
+      timer: null,
+    };
+    if (this.isAdmin) {
+      const p = this.prepare;
+      p.timer = setTimeout(() => {
+        if (this.prepare === p && !p.started) this.failPrepare('网络连接不完整，请重试开局');
+      }, PREPARE_MS);
+    }
+    this.checkPrepare();
+  }
+
+  checkPrepare() {
+    const p = this.prepare;
+    if (!p || p.started || this.closed) return;
+    const need = p.participants.length - 1;
+    if (this.net.peers().length >= need) {
+      if (!p.sentReady) {
+        p.sentReady = true;
+        this.broadcast({ t: 'ready', handNo: p.handNo, handId: p.handId, seat: this.mySeat });
+        if (this.isAdmin) this.onReadyMsg({ handNo: p.handNo, handId: p.handId, seat: this.mySeat });
+      }
+      return;
+    }
+    if (Date.now() - p.startedAt < PREPARE_MS) {
+      p.poll = setTimeout(() => this.checkPrepare(), 150);
+    } else if (this.isAdmin) {
+      this.failPrepare('网络连接不完整，请重试开局');
+    } else {
+      this.toast('网络连接不完整，等待房主重试');
+    }
+  }
+
+  onReadyMsg(msg) {
+    if (!this.isAdmin) return;
+    const p = this.prepare;
+    if (!p || msg.handId !== p.handId || msg.handNo !== p.handNo) return;
+    if (!p.participants.includes(msg.seat)) return;
+    p.ready.add(msg.seat);
+    if (!p.participants.every((s) => p.ready.has(s))) return;
+
+    p.started = true;
+    clearTimeout(p.poll);
+    clearTimeout(p.timer);
+    const handMsg = p.msg;
+    this.prepare = null;
+    if (!handMsg) return;
+    this.handNo = handMsg.handNo;
+    this.dealerSeat = handMsg.dealerSeat;
+    this.broadcast(handMsg);
+    this.onHandStart(handMsg);
+  }
+
+  failPrepare(reason) {
+    const p = this.prepare;
+    if (!p) return;
+    this.broadcast({ t: 'prepareAbort', handNo: p.handNo, handId: p.handId, reason });
+    this.clearPrepare();
+    this.phase = this.handNo > 0 ? 'intermission' : 'waiting';
+    this.toast(reason);
+    this.onChangeNow();
+  }
+
+  onPrepareAbort(msg) {
+    const p = this.prepare;
+    if (!p || msg.handId !== p.handId) return;
+    this.clearPrepare();
+    this.phase = this.handNo > 0 ? 'intermission' : 'waiting';
+    this.toast(String(msg.reason || '开局失败，请重试'));
+    this.onChangeNow();
   }
 
   onHandStart(msg) {
@@ -423,6 +562,7 @@ export class OnlineSession {
     if (this.hand && !this.hand.complete) return;
     if (msg.handNo < this.handNo) return;
     if (this.mySeat == null) return;
+    this.clearPrepare();
 
     this.handNo = msg.handNo;
     this.handId = msg.handId;
@@ -1337,6 +1477,7 @@ export class OnlineSession {
   applyAbort(reason) {
     clearTimeout(this.turnTimer);
     clearTimeout(this.leaveAbortTimer);
+    this.clearPrepare();
     this.clearStall();
     // 掉线不继续演发牌/翻牌，直接显示作废和退款
     if (this.game) this.game.skipPresentation();
@@ -1374,6 +1515,7 @@ export class OnlineSession {
   close(reason = '') {
     if (this.closed) return;
     this.closed = true;
+    this.clearPrepare();
     clearTimeout(this.turnTimer);
     clearTimeout(this.leaveAbortTimer);
     clearTimeout(this.stallTimer);

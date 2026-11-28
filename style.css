@@ -836,7 +836,7 @@ button.avatar {
   justify-content: space-between;
   gap: 8px;
 }
-.swap-head strong { font-size: 13px; color: var(--gold); letter-spacing: .04em; }
+.swap-head strong { font-size: 13px; color: var(--gold); letter-spacing: .04em; white-space: nowrap; }
 .swap-head span { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .swap-pickline {
   font-size: 11px;
@@ -1913,6 +1913,9 @@ button.avatar {
   .interact-label { margin-bottom: 4px; }
   .interact-label small { display: none; }
   .interact-close { height: 36px; }
+  .swap-guide { display: none; }
+  .swap-ui { gap: 3px; padding: 4px 9px 5px; }
+  .swap-btns button { height: 34px; }
 }
 
 /* ---------- 手机竖屏：不重排界面，直接把横屏舞台转 90° ---------- */
@@ -1943,6 +1946,13 @@ button.avatar {
   .lobby h1 { font-size: clamp(28px, 7.6vw, 46px); }
   .room-wait { gap: clamp(16px, 4.5vh, 48px); }
   .waiting-code { font-size: clamp(32px, 8vw, 54px); }
+}
+
+/* 竖屏手机：换牌面板压扁成两行，避免盖住右下座位的底牌 */
+@media (orientation: portrait) and (max-width: 500px) {
+  .swap-guide { display: none; }
+  .swap-ui { gap: 3px; padding: 4px 9px 5px; }
+  .swap-btns button { height: 34px; }
 }
 
 /* 旋转后，视口宽度不再等于舞台宽度；把按宽度的断点改用屏幕高度判断 */
