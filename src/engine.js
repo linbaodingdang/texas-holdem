@@ -1,5 +1,5 @@
-import { evaluateBest } from './cards.js?v=20261128b';
-import { settlePots } from './pot.js?v=20261128b';
+import { evaluateBest } from './cards.js?v=20261128c';
+import { settlePots } from './pot.js?v=20261128c';
 
 const STREETS = ['preflop', 'flop', 'turn', 'river'];
 
@@ -14,7 +14,7 @@ const STREETS = ['preflop', 'flop', 'turn', 'river'];
  *   h.result                    // 结束后结算结果
  */
 export class Hand {
-  constructor({ players, dealerSeat, smallBlind = 10, bigBlind = 20, ante = 0, deck, swapEnabled = false }) {
+  constructor({ players, dealerSeat, smallBlind = 10, bigBlind = 20, ante = 0, deck, swapEnabled = false, swapDrawPositions = null }) {
     if (!Array.isArray(deck) || deck.length < 52) throw new Error('需要 52 张牌的牌堆');
 
     this.smallBlind = smallBlind;
@@ -31,7 +31,11 @@ export class Hand {
     this.swapIdx = -1;
     this.discarded = [];
     this._boardReserve = null;
+    this._boardReserveStart = -1;
     this._boardReservePos = 0;
+    // 联机换牌：每个座位预留在牌堆里的两个补牌位置，保证换到的牌也经过多方洗牌。
+    // 单机不传，按原来的顺序摸牌。
+    this._swapDrawPositions = swapDrawPositions || null;
     this._deck = deck.slice();
     this._deckPos = 0;
 
@@ -98,6 +102,7 @@ export class Hand {
     // 这样无论换几张，公共牌都不会被挪动，也为后面的联机审计留好位置。
     if (this.swapEnabled) {
       this._boardReserve = [];
+      this._boardReserveStart = this._deckPos;
       for (let i = 0; i < 5; i++) this._boardReserve.push(this._draw());
     }
 
@@ -290,9 +295,19 @@ export class Hand {
 
     const sorted = [...list].sort((a, b) => a - b);
     const discarded = [];
-    for (const i of sorted) {
+    for (let k = 0; k < sorted.length; k++) {
+      const i = sorted[k];
       discarded.push(p.hole[i]);
-      p.hole[i] = this._draw();
+      const fixed = this._swapDrawPositions && this._swapDrawPositions[seat];
+      const pos = fixed ? fixed[used + k] : null;
+      if (pos != null) {
+        if (!Number.isInteger(pos) || pos < 0 || pos >= this._deck.length) {
+          throw new Error('换牌发牌位置无效');
+        }
+        p.hole[i] = this._deck[pos];
+      } else {
+        p.hole[i] = this._draw();
+      }
     }
     this.discarded.push(...discarded);
     p.swapped += sorted.length;
@@ -304,7 +319,7 @@ export class Hand {
     } else {
       this.actor = seat;
     }
-    return { count: sorted.length, fee, discarded };
+    return { count: sorted.length, fee, discarded, indices: sorted };
   }
 
   /** 停手/超时：不换或结束第二次换牌机会 */
@@ -660,6 +675,12 @@ export class Hand {
   /** 联机发牌：把某一张牌写进牌堆的指定位置（公共牌在发街前填入） */
   setDeckCard(pos, card) {
     if (pos >= 0 && pos < this._deck.length) this._deck[pos] = card;
+    // 换牌局在构造时已经把 5 张公共牌锁进预留区；联机在发街前才拿到真实牌面，
+    // 因此必须同步更新预留区，否则翻牌会翻出占位牌。
+    if (this._boardReserve && this._boardReserveStart >= 0) {
+      const i = pos - this._boardReserveStart;
+      if (i >= 0 && i < this._boardReserve.length) this._boardReserve[i] = card;
+    }
   }
 
   /** 联机摊牌：写入某座位公开的底牌 */
@@ -685,7 +706,11 @@ export class Hand {
       swapIdx: this.swapIdx,
       discarded: this.discarded.slice(),
       boardReserve: this._boardReserve ? this._boardReserve.slice() : null,
+      boardReserveStart: this._boardReserveStart,
       boardReservePos: this._boardReservePos,
+      swapDrawPositions: this._swapDrawPositions
+        ? Object.fromEntries(Object.entries(this._swapDrawPositions).map(([k, v]) => [k, v.slice()]))
+        : null,
       deck: this._deck.slice(),
       deckPos: this._deckPos,
       board: this.board.slice(),
@@ -719,7 +744,11 @@ export class Hand {
     h.swapIdx = snap.swapIdx ?? -1;
     h.discarded = (snap.discarded || []).slice();
     h._boardReserve = snap.boardReserve ? snap.boardReserve.slice() : null;
+    h._boardReserveStart = snap.boardReserveStart ?? -1;
     h._boardReservePos = snap.boardReservePos ?? 0;
+    h._swapDrawPositions = snap.swapDrawPositions
+      ? Object.fromEntries(Object.entries(snap.swapDrawPositions).map(([k, v]) => [k, v.slice()]))
+      : null;
     h._deck = snap.deck.slice();
     h._deckPos = snap.deckPos;
     h.board = snap.board.slice();

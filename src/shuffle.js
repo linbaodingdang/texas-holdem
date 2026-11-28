@@ -13,7 +13,7 @@
 // 信任模型：作弊只能发生在"我拿到牌后谎报"，且必然在审计阶段暴露。
 // 这是室友局的合理强度，远好于"房主说了算"。
 
-import { sha256Bytes, sha256Hex, toBytes, bytesToHex } from './sha256.js?v=20261128b';
+import { sha256Bytes, sha256Hex, toBytes, bytesToHex } from './sha256.js?v=20261128c';
 
 export const DECK_SIZE = 52;
 
@@ -91,17 +91,27 @@ export function chainFor(pos, owner, seats) {
  *   pos 0..n-1    第一轮底牌
  *   pos n..2n-1   第二轮底牌
  *   pos 2n..2n+4  公共牌：翻牌 3 张、转牌 1 张、河牌 1 张
- * 这样 pos 就是牌堆下标，引擎按顺序 _draw() 时正好拿到对应牌。
+ *   swapSlots>0 时，每名玩家再预留 2 个补牌位，位于公共牌预留区之后。
+ * 这样 pos 就是牌堆下标，引擎按顺序 _draw() 时正好拿到对应牌；
+ * 换牌补位则由引擎按座位和已换张数显式取牌，未用到的位置不会被翻开。
  */
-export function cardPlanForOrder(orderSeats) {
+export function cardPlanForOrder(orderSeats, { swapSlots = 0 } = {}) {
   const order = [...orderSeats];
   const n = order.length;
   const plan = [];
   order.forEach((seat, i) => {
-    plan.push({ pos: i, owner: seat });
-    plan.push({ pos: n + i, owner: seat });
+    plan.push({ pos: i, owner: seat, kind: 'hole' });
+    plan.push({ pos: n + i, owner: seat, kind: 'hole' });
   });
-  for (let k = 0; k < 5; k++) plan.push({ pos: 2 * n + k, owner: null });
+  for (let k = 0; k < 5; k++) plan.push({ pos: 2 * n + k, owner: null, kind: 'board' });
+  let pos = 2 * n + 5;
+  if (swapSlots > 0) {
+    for (const seat of order) {
+      for (let k = 0; k < swapSlots; k++) {
+        plan.push({ pos: pos++, owner: seat, kind: 'swap' });
+      }
+    }
+  }
   return plan;
 }
 

@@ -9,22 +9,23 @@
 // 断线策略：一手牌里只要有人掉线，就由新房主宣布本手作废、筹码退回，
 // 等大家回到大厅状态后再开下一手。这样不会出现"少一个人的洗牌链"。
 
-import { Hand } from './engine.js?v=20261128b';
+import { Hand } from './engine.js?v=20261128c';
 import {
   ShuffleNode, cardPlanForOrder, commitmentOf, verifyDeal,
   bytesToHex, hexToBytes,
-} from './shuffle.js?v=20261128b';
-import { sha256Hex } from './sha256.js?v=20261128b';
-import { openRoom, randomToken } from './net.js?v=20261128b';
-import { EMOJI_IDS, TAUNT_IDS } from './interact.js?v=20261128b';
+} from './shuffle.js?v=20261128c';
+import { sha256Hex } from './sha256.js?v=20261128c';
+import { openRoom, randomToken } from './net.js?v=20261128c';
+import { EMOJI_IDS, TAUNT_IDS } from './interact.js?v=20261128c';
 
 export const SEATS = [0, 1, 2, 3, 4];
 export const TURN_MS = 45000;
+export const SWAP_MS = 40000;
 // 收到「牌已定型」后统一等这么久再开始发牌演出，给各客户端留出建牌局的时间。
 // 用「本地收到消息后再加固定延迟」而不是绝对时间戳，避免手机之间系统时钟偏差。
 export const DEAL_DELAY_MS = 600;
 
-const DEFAULT_SETTINGS = { startStack: 2000, smallBlind: 10, bigBlind: 20, ante: 0 };
+const DEFAULT_SETTINGS = { startStack: 2000, smallBlind: 10, bigBlind: 20, ante: 0, swapEnabled: true };
 
 function log(...args) {
   if (typeof console !== 'undefined') console.debug('[online]', ...args);
@@ -67,9 +68,17 @@ export class OnlineSession {
     this.lastSettled = null;        // 协调者确认「这批牌已定型」的标记
     this.dealStartAt = 0;           // 本地计算的发牌演出开始时间，不是跨设备时间戳
     this.revealEntries = new Map();
+    this.revealPositions = new Map();
     this.revealedSeats = new Set();
     this.myRevealSent = false;
     this.revealAsked = new Set();
+    this.swapState = new Map();
+    this.swapPlan = new Map();
+    this.swapAuditEntries = new Map();
+    this.swapRevealSeen = new Set();
+    this.mySwapRevealSent = false;
+    this.swapTurnSeat = null;
+    this.swapTurnEndsAt = 0;
     this.seeds = new Map();
     this.auditDone = false;
     this.turnEndsAt = 0;
@@ -303,6 +312,8 @@ export class OnlineSession {
       case 'holeReady': return this.onHoleReadyMsg(msg);
       case 'dealSettled': return this.onDealSettled(msg);
       case 'act': return this.onActMsg(msg);
+      case 'swap': return this.onActMsg(msg);
+      case 'swapReveal': return this.onSwapReveal(msg);
       case 'reveal': return this.onRevealMsg(msg);
       case 'holeReveal': return this.onHoleReveal(msg);
       case 'seed': return this.onSeed(msg);
@@ -429,9 +440,17 @@ export class OnlineSession {
     this.lastSettled = null;
     this.dealStartAt = 0;
     this.revealEntries.clear();
+    this.revealPositions.clear();
     this.revealedSeats.clear();
     this.myRevealSent = false;
     this.revealAsked.clear();
+    this.swapState.clear();
+    this.swapPlan.clear();
+    this.swapAuditEntries.clear();
+    this.swapRevealSeen.clear();
+    this.mySwapRevealSent = false;
+    this.swapTurnSeat = null;
+    this.swapTurnEndsAt = 0;
     this.seeds.clear();
     this.auditDone = false;
     this.resultSig = null;
@@ -450,9 +469,30 @@ export class OnlineSession {
     const dIdx = order.indexOf(this.dealerSeat);
     const n = order.length;
     const holeOrder = Array.from({ length: n }, (_, k) => order[(dIdx + 1 + k) % n]);
-    this.plan = cardPlanForOrder(holeOrder);
-    this.holePositions = this.plan.filter((p) => p.owner != null).map((p) => p.pos);
+    const useSwap = this.settings.swapEnabled !== false;
+    this.plan = cardPlanForOrder(holeOrder, { swapSlots: useSwap ? 2 : 0 });
+    this.holePositions = this.plan.filter((p) => p.owner != null && p.kind === 'hole').map((p) => p.pos);
     this.boardBase = 2 * n;
+
+    // 换牌补位：每个座位两个固定牌堆位置，换第 1/2 张时按顺序请求。
+    // 所有客户端从同一份 plan 推导，不依赖房主临时分配。
+    for (const seat of holeOrder) {
+      const positions = this.plan
+        .filter((p) => p.owner === seat && p.kind === 'swap')
+        .map((p) => p.pos)
+        .sort((a, b) => a - b);
+      this.swapPlan.set(seat, positions);
+      const holes = this.plan
+        .filter((p) => p.owner === seat && p.kind === 'hole')
+        .map((p) => p.pos)
+        .sort((a, b) => a - b);
+      this.swapState.set(seat, {
+        slots: holes.slice(0, 2),
+        next: 0,
+        lineage: [],
+        swaps: [],
+      });
+    }
 
     this.node = new ShuffleNode({
       seat: this.mySeat,
@@ -529,9 +569,12 @@ export class OnlineSession {
     if (this.hand || this.preDeal || !this.node) return;
 
     // 等所有人完成承诺、重复牌重发也结束；自己的底牌必须全部到手，
-    // 否则会把占位牌当成真牌打进引擎。
+    // 否则会把占位牌当成真牌打进引擎。换牌补位不在这一步，等换牌时再要。
     if (!this.holePositions || !this.boardSettled(this.holePositions)) return;
-    if (![...this.node.myPositions].every((pos) => this.node.myCards.has(pos))) return;
+    const ownHoles = this.plan
+      .filter((p) => p.owner === this.mySeat && p.kind === 'hole')
+      .map((p) => p.pos);
+    if (!ownHoles.every((pos) => this.node.myCards.has(pos))) return;
 
     const deck = new Array(52).fill(0);
     for (const [pos, card] of this.node.myCards) deck[pos] = card;
@@ -556,6 +599,7 @@ export class OnlineSession {
         smallBlind: this.settings.smallBlind,
         bigBlind: this.settings.bigBlind,
         ante: this.settings.ante,
+        swapEnabled: this.settings.swapEnabled !== false,
         deck: new Array(52).fill(0),
       });
     } catch (err) {
@@ -610,8 +654,8 @@ export class OnlineSession {
     for (const [pos, card] of this.node.myCards) deck[pos] = card;
     for (const pos of boardPositions) deck[pos] = this.node.board.get(pos);
     for (const [seat, cards] of this.revealEntries) {
-      const positions = this.plan
-        .filter((p) => p.owner === seat)
+      const positions = this.revealPositions.get(seat) || this.plan
+        .filter((p) => p.owner === seat && p.kind === 'hole')
         .map((p) => p.pos)
         .sort((a, b) => a - b);
       positions.forEach((pos, i) => { if (cards[i] != null) deck[pos] = cards[i]; });
@@ -631,6 +675,8 @@ export class OnlineSession {
         smallBlind: this.settings.smallBlind,
         bigBlind: this.settings.bigBlind,
         ante: this.settings.ante,
+        swapEnabled: this.settings.swapEnabled !== false,
+        swapDrawPositions: Object.fromEntries([...this.swapPlan].map(([seat, pos]) => [seat, pos.slice()])),
         deck,
       });
     } catch (err) {
@@ -666,6 +712,7 @@ export class OnlineSession {
       if (this.phase !== 'intermission') {
         this.phase = 'intermission';
         this.syncStacks();
+        this.sendSwapReveal();
         this.sendSeed();
         this.game.showResult();
         if (this.isAdmin) this.broadcastLobby();
@@ -688,11 +735,24 @@ export class OnlineSession {
   act(action) {
     const h = this.hand;
     if (!h || h.complete || this.pending) return;
-    if (h.actor !== this.mySeat) return;
+    if (h.phase !== 'betting' || h.actor !== this.mySeat) return;
     const seq = this.actionSeq + 1;
     const msg = { t: 'act', handNo: this.handNo, seq, seat: this.mySeat, action };
     this.broadcast(msg);
-    this.acceptAct(msg, true);
+    this.acceptAction(msg, true);
+  }
+
+  swap(indices) {
+    const h = this.hand;
+    if (!h || h.complete || this.pending) return;
+    if (h.phase !== 'swap' || h.actor !== this.mySeat) return;
+    if (!Array.isArray(indices)) return;
+    const sorted = indices.map(Number).sort((a, b) => a - b);
+    if (new Set(sorted).size !== sorted.length) return;
+    const seq = this.actionSeq + 1;
+    const msg = { t: 'swap', handNo: this.handNo, seq, seat: this.mySeat, indices: sorted };
+    this.broadcast(msg);
+    this.acceptAction(msg, true);
   }
 
   onActMsg(msg) {
@@ -711,7 +771,7 @@ export class OnlineSession {
       }, 6000);
       return;
     }
-    this.acceptAct(msg, false);
+    this.acceptAction(msg, false);
   }
 
   tryDrainQueue(force = false) {
@@ -719,14 +779,19 @@ export class OnlineSession {
     const next = this.actQueue.get(this.actionSeq + 1);
     if (next) {
       this.actQueue.delete(next.seq);
-      this.acceptAct(next, false);
+      this.acceptAction(next, false);
     } else if (force) {
       const first = [...this.actQueue.values()].sort((a, b) => a.seq - b.seq)[0];
       if (first && first.seq === this.actionSeq + 1) {
         this.actQueue.delete(first.seq);
-        this.acceptAct(first, false);
+        this.acceptAction(first, false);
       }
     }
+  }
+
+  acceptAction(msg, mine) {
+    if (msg.t === 'swap') return this.acceptSwap(msg, mine);
+    return this.acceptAct(msg, mine);
   }
 
   acceptAct(msg, mine) {
@@ -757,6 +822,7 @@ export class OnlineSession {
     }
 
     this.pending = {
+      kind: 'act',
       seq: msg.seq,
       seat: msg.seat,
       action: msg.action,
@@ -768,9 +834,121 @@ export class OnlineSession {
     this.advancePending();
   }
 
+  /** 联机换牌：先确定要用哪两个预留牌位，再等这几位洗牌结算。 */
+  acceptSwap(msg, mine) {
+    const h = this.hand;
+    if (!h || h.complete || this.pending) return;
+    if (h.phase !== 'swap') {
+      log('ignored swap outside swap phase');
+      return;
+    }
+    if (msg.seat !== h.actor) {
+      log('ignored swap from wrong seat', msg.seat, h.actor);
+      return;
+    }
+    if (!this.activeSeats.includes(msg.seat)) return;
+    if (!Array.isArray(msg.indices) || msg.indices.length > 2) return;
+    const indices = [...new Set(msg.indices.map(Number))].sort((a, b) => a - b);
+    if (indices.length !== msg.indices.length) return;
+    if (indices.some((i) => i !== 0 && i !== 1)) return;
+
+    const opt = h.swapOptions(msg.seat);
+    if (!opt) return;
+    if (indices.length > opt.maxCards) {
+      if (mine) this.toast(`本手最多还能换 ${opt.maxCards} 张`);
+      return;
+    }
+
+    const st = this.swapState.get(msg.seat);
+    const plan = this.swapPlan.get(msg.seat) || [];
+    if (indices.length && (!st || st.next + indices.length > plan.length)) {
+      if (mine) this.toast('换牌发牌位不足，本手作废');
+      return;
+    }
+    const needSwap = indices.length ? plan.slice(st.next, st.next + indices.length) : [];
+    if (needSwap.length !== indices.length) return;
+
+    this.pending = {
+      kind: 'swap',
+      seq: msg.seq,
+      seat: msg.seat,
+      indices,
+      needSwap,
+      swapDeckSet: false,
+    };
+    if (this.game) this.game.render();
+    this.advancePending();
+  }
+
+  noteSwap(seat, indices, positions) {
+    const st = this.swapState.get(seat);
+    if (!st) return;
+    const sorted = [...indices].sort((a, b) => a - b);
+    for (let k = 0; k < sorted.length; k++) {
+      const index = sorted[k];
+      const from = st.slots[index];
+      const to = positions[k];
+      st.lineage.push(from);
+      st.slots[index] = to;
+      st.swaps.push({ index, from, to });
+    }
+    st.next += sorted.length;
+  }
+
   advancePending() {
     const p = this.pending;
-    if (!p || !this.hand) return;
+    if (!p || !this.hand || !this.node) return;
+
+    if (p.kind === 'swap') {
+      const missing = p.needSwap.filter((pos) => (
+        p.seat === this.mySeat ? !this.node.myCards.has(pos) : !this.node.hashes.has(pos)
+      ));
+      if (missing.length) {
+        if (this.isCoordinator) {
+          for (const pos of missing) {
+            if (!this.node.expected.has(pos)) this.node.request(pos);
+          }
+        }
+        this.armStall();
+        return;
+      }
+      if (!p.swapDeckSet) {
+        for (const pos of p.needSwap) {
+          if (this.node.myCards.has(pos)) this.hand.setDeckCard(pos, this.node.myCards.get(pos));
+        }
+        p.swapDeckSet = true;
+      }
+
+      const captured = p.seat === this.mySeat
+        ? this.game?.captureSwapCards(p.seat, p.indices) || null
+        : null;
+      try {
+        this.hand.swap(p.seat, p.indices);
+      } catch (err) {
+        console.warn('apply swap failed', err);
+        this.pending = null;
+        this.toast('换牌同步失败');
+        return;
+      }
+      this.noteSwap(p.seat, p.indices, p.needSwap);
+      if (p.seat === this.mySeat) {
+        for (const i of p.indices) {
+          this.game?._seenHole.delete(i);
+          this.game?._newHole.add(i);
+        }
+        this.game?._swapPick.clear();
+      }
+      this.actionSeq = p.seq;
+      this.pending = null;
+      this.clearStall();
+      this.afterApply();
+      if (captured?.length) {
+        this.game?.animateDiscard(captured);
+        this.game?.flyNewCards(p.seat, p.indices);
+      }
+      this.tryDrainQueue();
+      return;
+    }
 
     if (p.needBoard.length) {
       const missing = p.needBoard.filter((pos) => !this.node.board.has(pos));
@@ -838,8 +1016,17 @@ export class OnlineSession {
   sendHoleReveal() {
     if (this.myRevealSent || !this.node) return;
     if (!this.revealAsked.has(this.mySeat)) return;
-    const entries = [...this.node.myCards.entries()].map(([pos, card]) => ({ pos, card }));
-    if (!entries.length) return;
+    const st = this.swapState.get(this.mySeat);
+    const mine = this.hand?.bySeat.get(this.mySeat);
+    const entries = [];
+    for (let index = 0; index < 2; index++) {
+      const pos = st?.slots?.[index];
+      if (pos == null) continue;
+      const card = this.node.myCards.get(pos) ?? mine?.hole?.[index];
+      if (card == null) continue;
+      entries.push({ index, pos, card });
+    }
+    if (entries.length !== 2) return;
     this.myRevealSent = true;
     this.broadcast({ t: 'holeReveal', handNo: this.handNo, seat: this.mySeat, entries });
   }
@@ -850,25 +1037,97 @@ export class OnlineSession {
     if (!Array.isArray(msg.entries)) return;
     const owner = this.node.plan.filter((p) => p.owner === msg.seat);
     const byPos = new Map(owner.map((p) => [p.pos, p]));
-    const entries = [];
+    const cards = [null, null];
+    const positions = [null, null];
     for (const e of msg.entries) {
       if (!byPos.has(e.pos)) return this.flagCheat(msg.seat, '摊牌位置不符');
+      if (e.index !== 0 && e.index !== 1) return this.flagCheat(msg.seat, '摊牌位置重复');
+      if (cards[e.index] != null) return this.flagCheat(msg.seat, '摊牌位置重复');
       if (!Number.isInteger(e.card) || e.card < 0 || e.card >= 52) return this.flagCheat(msg.seat, '摊牌牌面非法');
       const hash = this.node.hashes.get(e.pos);
       const want = commitmentOf(this.handId, e.card);
       if (!hash || hash !== want) return this.flagCheat(msg.seat, '摊牌与承诺不符');
-      entries.push(e);
+      cards[e.index] = e.card;
+      positions[e.index] = e.pos;
     }
-    entries.sort((a, b) => a.pos - b.pos);
-    if (entries.length !== 2) return this.flagCheat(msg.seat, '摊牌数量不对');
-    this.revealEntries.set(msg.seat, entries.map((e) => e.card));
+    if (cards.some((c) => c == null) || positions.some((p) => p == null)) {
+      return this.flagCheat(msg.seat, '摊牌数量不对');
+    }
+    // 换过牌的人必须亮当前底牌所在的牌位，不能拿换掉的旧牌来充数
+    const expected = this.swapState.get(msg.seat)?.slots;
+    if (expected && (positions[0] !== expected[0] || positions[1] !== expected[1])) {
+      return this.flagCheat(msg.seat, '摊牌位置与换牌记录不符');
+    }
+    this.revealEntries.set(msg.seat, cards);
+    this.revealPositions.set(msg.seat, positions);
     this.tryFinishPreDeal();
     this.advancePending();
   }
 
+  /** 换牌涉及的牌位（原底牌、被换掉的中间牌、当前补牌）在结算时公开，供全员审计 */
+  sendSwapReveal() {
+    if (this.mySwapRevealSent || !this.node) return;
+    const st = this.swapState.get(this.mySeat);
+    const seen = new Set();
+    const entries = [];
+    for (const sw of st?.swaps || []) {
+      for (const pos of [sw.from, sw.to]) {
+        if (pos == null || seen.has(pos)) continue;
+        seen.add(pos);
+        const card = this.node.myCards.get(pos);
+        if (!Number.isInteger(card)) return; // 还有牌没拿到，等下一次结算回调再发
+        entries.push({ pos, card });
+      }
+    }
+    entries.sort((a, b) => a.pos - b.pos);
+    this.mySwapRevealSent = true;
+    this.swapRevealSeen.add(this.mySeat);
+    this.recordSwapAudit(this.mySeat, entries);
+    this.broadcast({ t: 'swapReveal', handNo: this.handNo, seat: this.mySeat, entries });
+    this.checkAudit();
+  }
+
+  onSwapReveal(msg) {
+    if (msg.handNo !== this.handNo || !this.node) return;
+    if (!this.participants.includes(msg.seat) || this.swapRevealSeen.has(msg.seat)) return;
+    if (!Array.isArray(msg.entries)) return;
+    const st = this.swapState.get(msg.seat);
+    const expected = new Set();
+    for (const sw of st?.swaps || []) {
+      expected.add(sw.from);
+      expected.add(sw.to);
+    }
+    if (msg.entries.length !== expected.size) return this.flagCheat(msg.seat, '换牌公开数量不符');
+    const got = new Set();
+    for (const e of msg.entries) {
+      if (!e || !Number.isInteger(e.pos) || !expected.has(e.pos)) {
+        return this.flagCheat(msg.seat, '换牌发牌位不符');
+      }
+      if (got.has(e.pos)) return this.flagCheat(msg.seat, '换牌发牌位重复');
+      if (!Number.isInteger(e.card) || e.card < 0 || e.card >= 52) {
+        return this.flagCheat(msg.seat, '换牌牌面非法');
+      }
+      got.add(e.pos);
+      const hash = this.node.hashes.get(e.pos);
+      if (!hash || hash !== commitmentOf(this.handId, e.card)) {
+        return this.flagCheat(msg.seat, '换牌与承诺不符');
+      }
+    }
+    this.swapRevealSeen.add(msg.seat);
+    this.recordSwapAudit(msg.seat, msg.entries);
+    this.checkAudit();
+  }
+
+  recordSwapAudit(seat, entries) {
+    const merged = new Map((this.swapAuditEntries.get(seat) || []).map((e) => [e.pos, e.card]));
+    for (const e of entries) merged.set(e.pos, e.card);
+    const list = [...merged].map(([pos, card]) => ({ pos, card })).sort((a, b) => a.pos - b.pos);
+    this.swapAuditEntries.set(seat, list);
+  }
+
   flagCheat(seat, why) {
-    this.cheat = `座位 ${seat} 的摊牌校验失败：${why}`;
-    this.toast('检测到异常摊牌，本手结果不可信');
+    this.cheat = `座位 ${seat} 校验失败：${why}`;
+    this.toast('检测到异常牌面，本手结果不可信');
     this.onChangeNow();
   }
 
@@ -879,6 +1138,7 @@ export class OnlineSession {
       this.phase = 'intermission';
       this.syncStacks();
       this.stopTurnClock();
+      this.sendSwapReveal();
       this.sendSeed();
       this.game.showResult();
       this.game.toast(h.result?.type === 'abort' ? '本手作废，筹码已退回' : '本手结束');
@@ -908,18 +1168,36 @@ export class OnlineSession {
       this.turnEndsAt = 0;
       return;
     }
-    this.turnEndsAt = Date.now() + TURN_MS;
+    const swapping = h.phase === 'swap';
+    if (swapping) {
+      // 每人 40 秒；同一个人分步换两次不重新计时。
+      if (this.swapTurnSeat !== h.actor) {
+        this.swapTurnSeat = h.actor;
+        this.swapTurnEndsAt = Date.now() + SWAP_MS;
+      }
+      this.turnEndsAt = this.swapTurnEndsAt;
+    } else {
+      this.swapTurnSeat = null;
+      this.swapTurnEndsAt = 0;
+      this.turnEndsAt = Date.now() + TURN_MS;
+    }
     if (h.actor === this.mySeat) {
+      const delay = Math.max(0, this.turnEndsAt - Date.now());
       this.turnTimer = setTimeout(() => {
         const cur = this.hand;
         if (!cur || cur.complete || cur.actor !== this.mySeat || this.pending) return;
+        if (cur.phase === 'swap') {
+          this.toast('换牌超时，自动停');
+          this.swap([]);
+          return;
+        }
         const legal = cur.legalActions(this.mySeat);
         const action = legal.some((a) => a.type === 'check')
           ? { type: 'check' }
           : { type: 'fold' };
         this.game.toast(action.type === 'check' ? '超时，自动过牌' : '超时，自动弃牌');
         this.act(action);
-      }, TURN_MS);
+      }, delay);
     }
   }
 
@@ -940,6 +1218,8 @@ export class OnlineSession {
     clearTimeout(this.turnTimer);
     this.turnTimer = null;
     this.turnEndsAt = 0;
+    this.swapTurnSeat = null;
+    this.swapTurnEndsAt = 0;
     const el = document.getElementById('turnClock');
     if (el) el.textContent = '';
   }
@@ -985,6 +1265,12 @@ export class OnlineSession {
       this.onAudit('正在公开种子，校验本手洗牌…', null);
       return;
     }
+    // 换过牌的人要公开所有碰过的牌位（原牌、补牌）；没公开齐就先等
+    const swappers = needed.filter((seat) => (this.swapState.get(seat)?.swaps?.length || 0) > 0);
+    if (!swappers.every((seat) => this.swapRevealSeen.has(seat))) {
+      this.onAudit('正在公开换牌牌位，校验补牌…', null);
+      return;
+    }
     this.auditDone = true;
 
     for (const seat of needed) {
@@ -996,18 +1282,27 @@ export class OnlineSession {
       }
     }
 
+    const slotsOf = (seat) => this.swapState.get(seat)?.slots
+      || this.plan
+        .filter((p) => p.owner === seat && p.kind === 'hole')
+        .map((p) => p.pos)
+        .sort((a, b) => a - b);
+
     const cards = {};
     if (this.mySeat != null) {
       const mine = this.hand.bySeat.get(this.mySeat);
-      const positions = this.plan.filter((p) => p.owner === this.mySeat).map((p) => p.pos).sort((a, b) => a - b);
-      if (mine) positions.forEach((pos, i) => { if (mine.hole[i] != null) cards[pos] = mine.hole[i]; });
+      if (mine) slotsOf(this.mySeat).forEach((pos, i) => { if (mine.hole[i] != null) cards[pos] = mine.hole[i]; });
     }
     this.hand.board.forEach((card, k) => { cards[this.boardBase + k] = card; });
     for (const seat of this.revealedSeats) {
       const p = this.hand.bySeat.get(seat);
       if (!p) continue;
-      const positions = this.plan.filter((x) => x.owner === seat).map((x) => x.pos).sort((a, b) => a - b);
+      const positions = this.revealPositions.get(seat) || slotsOf(seat);
       positions.forEach((pos, i) => { if (p.hole[i] != null) cards[pos] = p.hole[i]; });
+    }
+    // 换牌碰过的牌位必须逐张对上承诺，篡改补牌会在这里露馅
+    for (const seat of swappers) {
+      for (const e of this.swapAuditEntries.get(seat) || []) cards[e.pos] = e.card;
     }
 
     const plan = this.plan.filter((p) => cards[p.pos] != null);

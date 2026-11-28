@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#050d09">
 <title>德扑 · 五人局</title>
 <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="./style.css?v=20261128b">
+<link rel="stylesheet" href="./style.css?v=20261128c">
 </head>
 <body>
 <div id="stage">
@@ -17,7 +17,17 @@
 
   <div class="center">
     <div class="pot" id="pot"></div>
-    <div class="board" id="board"></div>
+    <div class="table-row">
+      <div class="pile-wrap">
+        <div class="pile deck-pile" id="deckPile" aria-label="公用牌堆"></div>
+        <span class="pile-label">牌堆</span>
+      </div>
+      <div class="board" id="board"></div>
+      <div class="pile-wrap">
+        <div class="pile discard-pile" id="discardPile" aria-label="弃牌堆"></div>
+        <span class="pile-label">弃牌</span>
+      </div>
+    </div>
     <div class="street" id="street"></div>
   </div>
 
@@ -72,6 +82,6 @@
 </div>
 </div>
 
-<script type="module" src="./app.js?v=20261128b"></script>
+<script type="module" src="./app.js?v=20261128c"></script>
 </body>
 </html>

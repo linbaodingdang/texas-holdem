@@ -1,24 +1,24 @@
 import {
   makeDeck, shuffle, describeHand,
   RANKS, SUITS, SUIT_SYMBOL, rankOf, suitOf,
-} from './src/cards.js?v=20261128b';
-import { Hand } from './src/engine.js?v=20261128b';
-import { handStrength, botDecide, botSwap } from './src/ai.js?v=20261128b';
-import { OnlineSession } from './src/online.js?v=20261128b';
-import { makeRoomCode, inviteLink, ROOM_CODE_RE, randomToken } from './src/net.js?v=20261128b';
+} from './src/cards.js?v=20261128c';
+import { Hand } from './src/engine.js?v=20261128c';
+import { handStrength, botDecide, botSwap } from './src/ai.js?v=20261128c';
+import { OnlineSession } from './src/online.js?v=20261128c';
+import { makeRoomCode, inviteLink, ROOM_CODE_RE, randomToken } from './src/net.js?v=20261128c';
 import {
   holeDealSteps, dealDurationMs, DEAL_MS, BOARD_MS, BOARD_TAIL_MS,
-} from './src/deal.js?v=20261128b';
+} from './src/deal.js?v=20261128c';
 import {
   unlockSound, soundEnabled, setSoundEnabled, playDeal, playFlip,
-} from './src/sound.js?v=20261128b';
+} from './src/sound.js?v=20261128c';
 import {
   EMOJIS, TAUNTS, EMOJI_IDS, TAUNT_IDS, emojiById, tauntById,
   canInteract, visualSeat, BUBBLE_MS, INTERACT_COOLDOWN_MS,
-} from './src/interact.js?v=20261128b';
+} from './src/interact.js?v=20261128c';
 import {
   unlockVoice, playTaunt, voiceEnabled, setVoiceEnabled,
-} from './src/voice.js?v=20261128b';
+} from './src/voice.js?v=20261128c';
 
 const SAVE_KEY = 'texas-holdem:v1';
 const SEATS = [0, 1, 2, 3, 4];
@@ -26,6 +26,7 @@ const BOT_NAMES = ['小林', '阿杰', '大熊', '表姐'];
 const STREET_LABEL = { preflop: '翻牌前', flop: '翻牌', turn: '转牌', river: '河牌' };
 const NAME_RE = /^[一-龥]{1,6}$/;
 const DEFAULTS = { startStack: 2000, smallBlind: 10, bigBlind: 20, ante: 0, swapEnabled: true };
+const SWAP_MS = 40000;
 // 接收端比发送端宽松 400ms：网络抖动不应该把合法的 2 秒间隔压成“刷屏”
 const RECEIVE_COOLDOWN_MS = INTERACT_COOLDOWN_MS - 400;
 
@@ -146,6 +147,11 @@ class Game {
     this._boardAnimIndex = -1;
     this._flipAnim = new Set();
     this._swapPick = new Set();
+    this._newHole = new Set();
+    this._swapTurnSeat = null;
+    this._swapStartedAt = 0;
+    this._swapTimer = null;
+    this._clockTimer = setInterval(() => this.tickSwapClock(), 250);
     this._interactAt = 0;
     this._seatInteractAt = new Map();
     this._bubbles = new Map();
@@ -329,9 +335,24 @@ class Game {
     this.botTimer = setTimeout(() => {
       if (this.hand !== h || h.complete || h.actor !== actor || this._presenting) return;
       let action;
+      let captured = null;
+      const rects = swapping
+        ? [0, 1].map((i) => {
+          const el = document.querySelector(`.card[data-card="${actor}-${i}"]`);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { left: r.left, top: r.top, width: r.width, height: r.height };
+        })
+        : null;
       try {
         if (swapping) {
           action = botSwap(h, actor);
+          if (action?.indices?.length) {
+            captured = action.indices.map((i, k) => ({
+              card: action.discarded[k],
+              rect: rects?.[i],
+            })).filter((x) => x.card != null && x.rect);
+          }
         } else {
           action = botDecide(h, actor);
           h.act(actor, action);
@@ -344,6 +365,7 @@ class Game {
         } catch { /* ignore */ }
       }
       this.afterChange();
+      if (captured?.length) this.animateDiscard(captured);
     }, (swapping ? 850 : 700) + Math.random() * 450);
   }
 
@@ -377,6 +399,8 @@ class Game {
     this._boardAnimIndex = -1;
     this._flipAnim = new Set();
     this._swapPick = new Set();
+    this._newHole = new Set();
+    this.clearSwapTimer();
     this.clearInteractions();
   }
 
@@ -386,6 +410,50 @@ class Game {
     this._dealTimer = null;
     this._boardTimer = null;
     this._presentToken = (this._presentToken || 0) + 1;
+  }
+
+  clearSwapTimer() {
+    clearTimeout(this._swapTimer);
+    this._swapTimer = null;
+    this._swapTurnSeat = null;
+    this._swapStartedAt = 0;
+  }
+
+  /** 换牌每人 40 秒；同一个人分步换两次也不重新计时。 */
+  syncSwapTimer() {
+    const h = this.hand;
+    if (!h || h.phase !== 'swap' || h.actor == null || !this._dealt || this._presenting) {
+      this.clearSwapTimer();
+      return;
+    }
+    if (h.actor !== this._swapTurnSeat) {
+      this._swapTurnSeat = h.actor;
+      this._swapStartedAt = Date.now();
+      clearTimeout(this._swapTimer);
+      this._swapTimer = null;
+      if (!this.online && h.actor === this.mySeat) {
+        this._swapTimer = setTimeout(() => {
+          const cur = this.hand;
+          if (!cur || cur.phase !== 'swap' || cur.actor !== this.mySeat) return;
+          this._swapPick.clear();
+          this.toast('换牌超时，自动停');
+          this.swapPass();
+        }, SWAP_MS);
+      }
+    }
+  }
+
+  tickSwapClock() {
+    if (this.online) return;
+    const el = document.getElementById('turnClock');
+    if (!el) return;
+    const h = this.hand;
+    if (!h || h.phase !== 'swap' || h.actor !== this.mySeat || !this._swapStartedAt) {
+      el.textContent = '';
+      return;
+    }
+    const left = Math.max(0, Math.ceil((SWAP_MS - (Date.now() - this._swapStartedAt)) / 1000));
+    el.textContent = left > 0 ? `${left}s` : '';
   }
 
   /**
@@ -406,6 +474,9 @@ class Game {
     this._dealAnim = null;
     this._boardAnimIndex = -1;
     this._flipAnim = new Set();
+    this._seenHole = new Set();
+    this._swapPick = new Set();
+    this._newHole = new Set();
     this._onPresentationDone = onDone || null;
     this._presentWaiters = [];
 
@@ -462,6 +533,8 @@ class Game {
       this._dealAnim = { seat: step.seat, index: step.index };
       playDeal();
       this.render();
+      const cardEl = document.querySelector(`.card[data-card="${step.seat}-${step.index}"]`);
+      if (cardEl) this.flyFromDeck(cardEl, 190);
       this._dealAnim = null;
       this._dealTimer = setTimeout(tick, DEAL_MS);
     };
@@ -484,6 +557,8 @@ class Game {
         this._boardAnimIndex = this._boardShown - 1;
         playFlip();
         this.renderCenter(this.hand);
+        const boardEl = document.querySelector(`.card[data-board="${this._boardAnimIndex}"]`);
+        if (boardEl) this.flyFromDeck(boardEl, 220);
         this._boardAnimIndex = -1;
         this._boardTimer = setTimeout(step, BOARD_MS);
       } else {
@@ -555,6 +630,7 @@ class Game {
     const h = this.hand;
     if (!h || !h.complete) return;
     for (const i of [0, 1]) this._seenHole.add(i);
+    this._newHole.clear();
   }
 
   flipMine(index) {
@@ -563,6 +639,7 @@ class Game {
     if (index !== 0 && index !== 1) return;
     if (this._seenHole.has(index)) return;
     this._seenHole.add(index);
+    this._newHole.delete(index);
     this._flipAnim.add(index);
     playFlip();
     this.render();
@@ -575,6 +652,7 @@ class Game {
     for (const i of [0, 1]) {
       if (!this._seenHole.has(i)) {
         this._seenHole.add(i);
+        this._newHole.delete(i);
         this._flipAnim.add(i);
         changed = true;
       }
@@ -609,10 +687,19 @@ class Game {
 
   // ---------- 单机换牌操作 ----------
 
+  myHoleSeen() {
+    const p = this.hand?.bySeat.get(this.mySeat);
+    return !!p && p.hole.length > 0 && p.hole.every((_, i) => this._seenHole.has(i));
+  }
+
   toggleSwapPick(index) {
     const h = this.hand;
-    if (!h || h.phase !== 'swap' || h.actor !== 0) return;
-    const opt = h.swapOptions(0);
+    if (!h || h.phase !== 'swap' || h.actor !== this.mySeat) return;
+    if (!this.myHoleSeen()) {
+      this.toast('先点开两张底牌，再选择要换的牌');
+      return;
+    }
+    const opt = h.swapOptions(this.mySeat);
     if (!opt) return;
     if (index !== 0 && index !== 1) return;
 
@@ -630,35 +717,128 @@ class Game {
 
   swapSelected() {
     const h = this.hand;
-    if (!h || h.phase !== 'swap' || h.actor !== 0) return;
-    const opt = h.swapOptions(0);
+    if (!h || h.phase !== 'swap' || h.actor !== this.mySeat) return;
+    if (!this.myHoleSeen()) {
+      this.toast('先点开两张底牌，再选择要换的牌');
+      return;
+    }
+    const opt = h.swapOptions(this.mySeat);
     if (!opt) return;
     const picks = [...this._swapPick].filter((i) => i === 0 || i === 1).slice(0, opt.maxCards);
     if (!picks.length) {
       this.toast('先点自己的底牌，选 1 或 2 张再确认');
       return;
     }
+    this._swapPick.clear();
+    if (this.online) {
+      this.online.swap(picks);
+      return;
+    }
+    const captured = this.captureSwapCards(this.mySeat, picks);
     try {
-      h.swap(0, picks);
+      h.swap(this.mySeat, picks);
     } catch (err) {
       this.toast(String(err.message || err));
       return;
     }
-    this._swapPick.clear();
+    for (const i of picks) {
+      this._seenHole.delete(i);
+      this._newHole.add(i);
+    }
     this.afterChange();
+    this.animateDiscard(captured);
+    this.flyNewCards(this.mySeat, picks);
   }
 
   swapPass() {
     const h = this.hand;
-    if (!h || h.phase !== 'swap' || h.actor !== 0) return;
+    if (!h || h.phase !== 'swap' || h.actor !== this.mySeat) return;
+    this._swapPick.clear();
+    if (this.online) {
+      this.online.swap([]);
+      return;
+    }
     try {
-      h.swapPass(0);
+      h.swapPass(this.mySeat);
     } catch (err) {
       this.toast(String(err.message || err));
       return;
     }
-    this._swapPick.clear();
     this.afterChange();
+  }
+
+  /** 换牌前记下旧牌的位置和牌面，换完后再飞出，避免 DOM 被重渲染打断。 */
+  captureSwapCards(seat, indices) {
+    const out = [];
+    const p = this.hand?.bySeat.get(seat);
+    if (!p) return out;
+    for (const i of indices) {
+      const el = document.querySelector(`.card[data-card="${seat}-${i}"]`);
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      out.push({ card: p.hole[i], rect: { left: r.left, top: r.top, width: r.width, height: r.height } });
+    }
+    return out;
+  }
+
+  animateDiscard(captured) {
+    if (!captured?.length) return;
+    const app = $('app');
+    const appRect = app.getBoundingClientRect();
+    const dest = $('discardPile').getBoundingClientRect();
+    for (const item of captured) {
+      const ghost = document.createElement('div');
+      ghost.className = 'card flying-card';
+      ghost.innerHTML = `<span class="rank">${RANKS[rankOf(item.card)]}</span><span class="suit">${SUIT_SYMBOL[SUITS[suitOf(item.card)]]}</span>`;
+      if (suitOf(item.card) === 1 || suitOf(item.card) === 2) ghost.classList.add('red');
+      ghost.style.left = `${item.rect.left - appRect.left}px`;
+      ghost.style.top = `${item.rect.top - appRect.top}px`;
+      ghost.style.width = `${item.rect.width}px`;
+      ghost.style.height = `${item.rect.height}px`;
+      app.appendChild(ghost);
+      const dx = dest.left + dest.width / 2 - (item.rect.left + item.rect.width / 2);
+      const dy = dest.top + dest.height / 2 - (item.rect.top + item.rect.height / 2);
+      const anim = ghost.animate([
+        { transform: 'translate(0, 0) scale(1) rotate(0deg)', opacity: 1, offset: 0 },
+        { transform: `translate(${dx * 0.55}px, ${dy * 0.55 - 16}px) scale(.82) rotate(${dx > 0 ? 10 : -10}deg)`, opacity: 1, offset: 0.55 },
+        { transform: `translate(${dx}px, ${dy}px) scale(.58) rotate(${dx > 0 ? 18 : -18}deg)`, opacity: 0, offset: 1 },
+      ], { duration: 360, easing: 'cubic-bezier(.3,.75,.35,1)' });
+      anim.finished.catch(() => {}).finally(() => ghost.remove());
+    }
+    setTimeout(() => {
+      const pile = $('discardPile');
+      if (!pile) return;
+      pile.classList.remove('landing');
+      void pile.offsetWidth;
+      pile.classList.add('landing');
+    }, 300);
+  }
+
+  /** 新换来的牌先背面落到座位，等玩家自己点开；这里只负责从牌堆飞过去。 */
+  flyNewCards(seat, indices) {
+    for (const i of indices) {
+      const el = document.querySelector(`.card[data-card="${seat}-${i}"]`);
+      if (el) this.flyFromDeck(el, 300);
+    }
+  }
+
+  flyFromDeck(el, duration = 190) {
+    const deck = $('deckPile');
+    if (!el || !deck) return;
+    el.classList.remove('deal');
+    const from = deck.getBoundingClientRect();
+    const to = el.getBoundingClientRect();
+    if (!from.width || !to.width) return;
+    const dx = from.left + from.width / 2 - (to.left + to.width / 2);
+    const dy = from.top + from.height / 2 - (to.top + to.height / 2);
+    el.animate([
+      { transform: `translate(${dx}px, ${dy}px) scale(.66) rotate(-12deg)`, opacity: 0.15, offset: 0 },
+      { transform: `translate(${dx * 0.55}px, ${dy * 0.55 - 10}px) scale(.78) rotate(-5deg)`, opacity: 1, offset: 0.45 },
+      { transform: 'translate(0, 0) scale(1) rotate(0deg)', opacity: 1, offset: 1 },
+    ], { duration, easing: 'cubic-bezier(.2,.8,.3,1)' });
+    deck.classList.remove('drawing');
+    void deck.offsetWidth;
+    deck.classList.add('drawing');
   }
 
   onAction(act) {
@@ -706,18 +886,12 @@ class Game {
     const h = this.hand;
     if (!h) return;
 
-    // 换牌局进入换牌阶段时底牌本来就是明牌；看完并换完后继续明牌下注，
-    // 不能因为离开换牌阶段就重新扣回背面。
-    if (h.swapEnabled && h.phase === 'swap' && this._dealt && h.order.includes(this.mySeat)) {
-      this._seenHole.add(0);
-      this._seenHole.add(1);
-    }
-
     if (h.phase !== 'swap' || h.actor !== this.mySeat) this._swapPick.clear();
     if (h.phase === 'swap') {
       this.raising = false;
       $('raisePanel').hidden = true;
     }
+    this.syncSwapTimer();
 
     $('handNo').textContent = `第 ${this.handNo} 手`;
     $('blindInfo').textContent = h.ante > 0
@@ -771,28 +945,32 @@ class Game {
     const shownCount = this._dealt ? p.hole.length : (this._dealShown.get(seat) || 0);
     const cards = p.hole.length
       ? p.hole.map((c, i) => {
-        if (i >= shownCount) return cardHTML(null, 'sm ghost');
+        const cardAttr = `data-card="${seat}-${i}"`;
+        if (i >= shownCount) return cardHTML(null, 'sm ghost', cardAttr);
         const anim = this._dealAnim && this._dealAnim.seat === seat && this._dealAnim.index === i ? 'deal' : '';
-        return cardHTML(isMe || reveal ? c : null, `sm ${anim}`.trim());
+        return cardHTML(isMe || reveal ? c : null, `sm ${anim}`.trim(), cardAttr);
       }).join('')
       : `${cardHTML(null, 'sm ghost')}${cardHTML(null, 'sm ghost')}`;
 
     if (isMe) {
       const swapping = h.phase === 'swap';
-      const canPick = swapping && h.actor === this.mySeat;
+      const seenCount = [0, 1].filter((i) => this._seenHole.has(i)).length;
+      const allSeen = p.hole.length > 0 && p.hole.every((_, i) => this._seenHole.has(i));
+      const canPick = swapping && h.actor === this.mySeat && allSeen;
       const mine = p.hole.length
         ? p.hole.map((c, i) => {
-          if (i >= shownCount) return cardHTML(null, 'ghost');
+          const cardAttr = `data-card="${seat}-${i}"`;
+          if (i >= shownCount) return cardHTML(null, 'ghost', cardAttr);
           const anim = this._dealAnim && this._dealAnim.seat === seat && this._dealAnim.index === i ? 'deal' : '';
-          const seen = this._seenHole.has(i) || h.complete || swapping;
+          const seen = this._seenHole.has(i) || h.complete;
           if (!seen) {
-            const attr = this._dealt ? `data-hole="${i}"` : '';
-            return cardHTML(null, `peekable ${anim}`.trim(), attr);
+            const attr = this._dealt ? `data-hole="${i}" ${cardAttr}` : cardAttr;
+            return cardHTML(null, `peekable ${anim} ${this._newHole.has(i) ? 'new-deal' : ''}`.trim(), attr);
           }
           const flip = this._flipAnim.has(i) ? 'flip' : '';
           const picked = canPick && this._swapPick.has(i);
           const extra = `${anim} ${flip} ${canPick ? 'swapable' : ''} ${picked ? 'swap-pick' : ''}`.trim();
-          const attr = canPick ? `data-swaphole="${i}"` : '';
+          const attr = canPick ? `data-swaphole="${i}" ${cardAttr}` : cardAttr;
           return cardHTML(c, extra, attr);
         }).join('')
         : `${cardHTML(null, 'ghost')}${cardHTML(null, 'ghost')}`;
@@ -805,9 +983,10 @@ class Game {
       const meSwap = p.swapped > 0
         ? `<em class="swap-tag">换 ${p.swapped} 张</em>`
         : (swapping && active ? '<em class="swap-tag live">换牌中</em>' : '');
-      const seenCount = [0, 1].filter((i) => this._seenHole.has(i)).length;
-      const hint = this._dealt && !h.complete && !swapping && p.hole.length >= 2 && seenCount < 2
-        ? `<button class="peek-hint" data-peek="all">${seenCount === 0 ? '点击看牌' : '全部翻开'}</button>`
+      const hint = this._dealt && !h.complete && p.hole.length >= 2 && seenCount < 2
+        ? (swapping
+          ? '<span class="peek-hint static">先点开两张底牌</span>'
+          : `<button class="peek-hint" data-peek="all">${seenCount === 0 ? '点击看牌' : '全部翻开'}</button>`)
         : '';
       return `<div class="${cls}" data-seat="${visual}">
         <div class="box">
@@ -867,10 +1046,35 @@ class Game {
     const shown = Math.min(this._boardShown, h.board.length);
     const boardCards = h.board.slice(0, shown).map((c, i) => {
       const anim = this._boardAnimIndex === i ? 'flip' : '';
-      return cardHTML(c, anim);
+      return cardHTML(c, anim, `data-board="${i}"`);
     }).join('');
     const slots = '<div class="card slot"></div>'.repeat(5 - shown);
     $('board').innerHTML = boardCards + slots;
+
+    // 牌堆厚度只做示意；数字按「已经离开牌堆的牌」估算，发牌时会一张张减少。
+    // 换牌局的 5 张公共牌一开始就锁在牌堆固定位置，补牌也各占一位，所以别重复扣公共牌。
+    const shownHoles = this._dealt
+      ? h.order.length * 2
+      : [...this._dealShown.values()].reduce((a, b) => a + b, 0);
+    const leftInDeck = h.swapEnabled
+      ? 52 - shownHoles - 5 - h.discarded.length
+      : 52 - shownHoles - shown;
+    const left = Math.max(0, Math.min(52, leftInDeck));
+    const deck = $('deckPile');
+    if (deck) {
+      deck.innerHTML = '<i></i><i></i><i></i>'
+        + `<span class="pile-count">${left}</span>`;
+      deck.setAttribute('aria-label', `公用牌堆，剩余约 ${left} 张`);
+    }
+    const nDiscard = h.discarded.length;
+    const discard = $('discardPile');
+    if (discard) {
+      const backs = Math.min(nDiscard, 5);
+      discard.className = `pile discard-pile${nDiscard ? '' : ' empty'}`;
+      discard.innerHTML = '<i></i>'.repeat(backs)
+        + (nDiscard ? `<span class="pile-count">${nDiscard}</span>` : '');
+      discard.setAttribute('aria-label', `弃牌堆，共 ${nDiscard} 张`);
+    }
 
     $('street').textContent = h.complete
       ? '本手结束'
@@ -893,7 +1097,7 @@ class Game {
     const p = h.bySeat.get(h.actor);
     el.hidden = false;
     el.className = `turn-banner${mine ? ' mine' : ''}`;
-    const clock = this.online ? '<span class="turn-clock" id="turnClock"></span>' : '';
+    const clock = '<span class="turn-clock" id="turnClock"></span>';
     if (h.phase === 'swap') {
       const used = h.swapUsed[h.actor] || 0;
       const who = mine ? '轮到你换牌' : `${esc(p ? p.name : '')} 正在换牌`;
@@ -902,6 +1106,7 @@ class Game {
       el.innerHTML = `<span class="dot"></span>${mine ? '轮到你 · 该你了' : `轮到 ${esc(p ? p.name : '')} 行动`}${clock}`;
     }
     if (this.online) this.online.tickClock();
+    else this.tickSwapClock();
   }
 
   renderActions(h) {
@@ -971,26 +1176,30 @@ class Game {
 
     const picks = [...this._swapPick].filter((i) => i === 0 || i === 1).slice(0, opt.maxCards);
     const fee = picks.length * opt.fee;
-    const guide = opt.used
-      ? '这是最后一次机会：再换最后 1 张，或直接停。换完进入翻牌前下注。'
-      : '看完两张底牌再选：选 1 张是分步换；选 2 张会一次换完并锁定。换完进入翻牌前下注。';
+    const allSeen = this.myHoleSeen();
+    const guide = !allSeen
+      ? '先点开自己的两张底牌；看完再选要换的牌。每人 40 秒，超时自动停。'
+      : opt.used
+        ? '这是最后一次机会：再换最后 1 张，或直接停。新牌会背面发来，点开确认。'
+        : '选 1 张是分步换，选 2 张会一次换完并锁定。新牌会背面发来，点开确认。';
     const goLabel = picks.length
       ? `${opt.used ? '再换 1 张' : `换 ${picks.length} 张`} · ${fmt(fee)}`
-      : '请先选牌';
+      : (allSeen ? '请先选牌' : '先看牌');
+    const pickline = !allSeen
+      ? '先点开两张底牌'
+      : (picks.length ? `已选 ${picks.length} 张 · 费用 ${fmt(fee)}` : '点自己的底牌，选择要换掉的牌');
 
     el.innerHTML = `
       <div class="swap-ui">
         <div class="swap-head">
           <strong>换牌</strong>
-          <span>每张 ${fmt(opt.fee)} · 本手还可换 ${opt.maxCards} 张</span>
+          <span>每张 ${fmt(opt.fee)} · 还可换 ${opt.maxCards} 张 · 40 秒</span>
         </div>
-        <div class="swap-pickline${picks.length ? ' picked' : ''}">${
-          picks.length ? `已选 ${picks.length} 张 · 费用 ${fmt(fee)}` : '点自己的底牌，选择要换掉的牌'
-        }</div>
+        <div class="swap-pickline${picks.length ? ' picked' : ''}">${pickline}</div>
         <div class="swap-guide">${guide}</div>
         <div class="swap-btns">
           <button class="swap-pass" data-swap="pass">${opt.used ? '停' : '不换'}</button>
-          <button class="swap-go" data-swap="go"${picks.length ? '' : ' disabled'}>${goLabel}</button>
+          <button class="swap-go" data-swap="go"${picks.length && allSeen ? '' : ' disabled'}>${goLabel}</button>
         </div>
       </div>
     `;
@@ -1010,6 +1219,9 @@ class Game {
       return;
     }
     this.autoRevealMine();
+    // 本手结束可能没有经过下注动作（摊牌/掉线），这里补一次桌面渲染，
+    // 否则换牌时背面发来的新牌会一直扣着，对手的摊牌牌面也不会亮。
+    this.render();
     if (res.type === 'abort') return this.showAbortResult(h, res);
 
     const evaluated = res.showdown?.evaluated || {};
