@@ -1,24 +1,24 @@
 import {
   makeDeck, shuffle, describeHand,
   RANKS, SUITS, SUIT_SYMBOL, rankOf, suitOf,
-} from './src/cards.js?v=20261128d';
-import { Hand } from './src/engine.js?v=20261128d';
-import { handStrength, botDecide, botSwap } from './src/ai.js?v=20261128d';
-import { OnlineSession } from './src/online.js?v=20261128d';
-import { makeRoomCode, inviteLink, ROOM_CODE_RE, randomToken } from './src/net.js?v=20261128d';
+} from './src/cards.js?v=20261128e';
+import { Hand } from './src/engine.js?v=20261128e';
+import { handStrength, botDecide, botSwap } from './src/ai.js?v=20261128e';
+import { OnlineSession } from './src/online.js?v=20261128e';
+import { makeRoomCode, inviteLink, ROOM_CODE_RE, randomToken } from './src/net.js?v=20261128e';
 import {
   holeDealSteps, dealDurationMs, DEAL_MS, BOARD_MS, BOARD_TAIL_MS,
-} from './src/deal.js?v=20261128d';
+} from './src/deal.js?v=20261128e';
 import {
   unlockSound, soundEnabled, setSoundEnabled, playDeal, playFlip,
-} from './src/sound.js?v=20261128d';
+} from './src/sound.js?v=20261128e';
 import {
   EMOJIS, TAUNTS, EMOJI_IDS, TAUNT_IDS, emojiById, tauntById,
   canInteract, visualSeat, BUBBLE_MS, INTERACT_COOLDOWN_MS,
-} from './src/interact.js?v=20261128d';
+} from './src/interact.js?v=20261128e';
 import {
   unlockVoice, playTaunt, voiceEnabled, setVoiceEnabled,
-} from './src/voice.js?v=20261128d';
+} from './src/voice.js?v=20261128e';
 
 const SAVE_KEY = 'texas-holdem:v1';
 const SEATS = [0, 1, 2, 3, 4];
@@ -96,8 +96,9 @@ function cardHTML(card, extra = '', attrs = '') {
     return `<div class="card back ${cls} ${extra}" ${attrs}></div>`;
   }
   const red = suitOf(card) === 1 || suitOf(card) === 2;
+  const rank = RANKS[rankOf(card)];
   return `<div class="card ${red ? 'red' : ''} ${extra}" ${attrs}>
-    <span class="rank">${RANKS[rankOf(card)]}</span>
+    <span class="rank${rank.length > 1 ? ' ten' : ''}">${rank}</span>
     <span class="suit">${SUIT_SYMBOL[SUITS[suitOf(card)]]}</span>
   </div>`;
 }
@@ -789,7 +790,7 @@ class Game {
     for (const item of captured) {
       const ghost = document.createElement('div');
       ghost.className = 'card flying-card';
-      ghost.innerHTML = `<span class="rank">${RANKS[rankOf(item.card)]}</span><span class="suit">${SUIT_SYMBOL[SUITS[suitOf(item.card)]]}</span>`;
+      ghost.innerHTML = `<span class="rank${RANKS[rankOf(item.card)].length > 1 ? ' ten' : ''}">${RANKS[rankOf(item.card)]}</span><span class="suit">${SUIT_SYMBOL[SUITS[suitOf(item.card)]]}</span>`;
       if (suitOf(item.card) === 1 || suitOf(item.card) === 2) ghost.classList.add('red');
       ghost.style.left = `${item.rect.left - appRect.left}px`;
       ghost.style.top = `${item.rect.top - appRect.top}px`;
@@ -1637,9 +1638,24 @@ function showWaitingRoom(sess) {
   }).join('');
 
   const canStart = sess.isAdmin && sess.phase === 'waiting' && sess.onlineCount >= 2;
+  const waited = Math.max(0, Math.round((Date.now() - (sess.connectStartedAt || Date.now())) / 1000));
   const status = sess.phase === 'connecting'
-    ? (sess.mySeat == null ? '正在连接房主…' : '正在进入房间…')
+    ? (sess.mySeat == null ? `正在连接房主… ${waited}s` : `正在进入房间… ${waited}s`)
     : `${sess.onlineCount} / 5 在线${sess.isAdmin ? ' · 你是房主' : ''}`;
+  const connecting = sess.phase === 'connecting' && !sess.isCreator;
+  clearInterval(sess._statusTicker);
+  if (connecting) {
+    const started = sess.connectStartedAt || Date.now();
+    sess._statusTicker = setInterval(() => {
+      const el = document.getElementById('waitStatusText');
+      if (!el || online !== sess || sess.phase !== 'connecting') {
+        clearInterval(sess._statusTicker);
+        return;
+      }
+      const sec = Math.max(0, Math.round((Date.now() - started) / 1000));
+      el.textContent = sess.mySeat == null ? `正在连接房主… ${sec}s` : `正在进入房间… ${sec}s`;
+    }, 1000);
+  }
 
   lobby.innerHTML = `
     <div class="room-wait">
@@ -1650,17 +1666,18 @@ function showWaitingRoom(sess) {
           <input id="inviteUrl" readonly value="${esc(link)}" aria-label="邀请链接">
           <button class="ghost-btn" id="copyInvite">复制</button>
         </div>
-        <div class="waiting-hint">把邀请链接发给室友，点开就能进。最多 5 人，同一 WiFi 更稳。</div>
+        <div class="waiting-hint">把邀请链接发给室友，点开就能进。最多 5 人，同一 WiFi 更稳；微信内置浏览器偶尔会限制 P2P，连不上可改用系统浏览器。</div>
       </div>
       <div class="waiting-right">
         <div class="waiting-seats">${seatHTML}</div>
         <div class="waiting-actions">
           <button class="ghost-btn" id="leaveRoom">退出</button>
+          ${connecting ? '<button class="ghost-btn" id="retryRoom">重新连接</button>' : ''}
           ${sess.phase === 'waiting' && sess.isAdmin
             ? `<button class="primary-btn" id="startRoom"${canStart ? '' : ' disabled'}>${canStart ? '开始游戏' : '至少 2 人'}</button>`
             : `<div class="waiting-wait">${sess.mySeat == null ? '等待房主安排座位…' : '等待房主开始…'}</div>`}
         </div>
-        <div class="waiting-status"><span class="dot"></span>${esc(status)}</div>
+        <div class="waiting-status"><span class="dot"></span><span id="waitStatusText">${esc(status)}</span></div>
       </div>
     </div>
   `;
@@ -1679,6 +1696,9 @@ function showWaitingRoom(sess) {
 
   if ($('startRoom')) {
     $('startRoom').addEventListener('click', () => sess.startGame());
+  }
+  if ($('retryRoom')) {
+    $('retryRoom').addEventListener('click', () => retryOnline());
   }
 
   let armed = false;
@@ -1730,6 +1750,16 @@ function showIntermissionSheet(sess) {
   if ($('interNext') && !$('interNext').disabled) {
     $('interNext').addEventListener('click', () => sess.nextHand());
   }
+}
+
+function retryOnline() {
+  if (!online || online.isCreator) return;
+  const { roomId, name } = online;
+  const old = online;
+  online = null;
+  try { old.close(); } catch { /* ignore */ }
+  startOnline({ roomId, name, isCreator: false, settings: {} });
+  game.toast('正在重新连接房间…');
 }
 
 function exitOnline() {

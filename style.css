@@ -291,6 +291,7 @@ body {
   flex: none;
 }
 .card .rank { font-size: calc(var(--card-w) * .42); letter-spacing: -.04em; }
+.card .rank.ten { font-size: calc(var(--card-w) * .34); letter-spacing: -.07em; }
 .card .suit { font-size: calc(var(--card-w) * .38); margin-top: 2px; }
 .card.red { color: #d6402f; }
 
@@ -350,6 +351,7 @@ body {
 
 .card.sm { width: var(--sm-w); height: var(--sm-h); border-radius: 4px; }
 .card.sm .rank { font-size: calc(var(--sm-w) * .44); }
+.card.sm .rank.ten { font-size: calc(var(--sm-w) * .34); letter-spacing: -.08em; }
 .card.sm .suit { font-size: calc(var(--sm-w) * .38); margin-top: 1px; }
 .card.sm.back { box-shadow: 0 1px 3px rgba(0, 0, 0, .45), inset 0 0 0 1px rgba(0, 0, 0, .18); }
 

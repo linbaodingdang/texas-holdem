@@ -3,7 +3,7 @@
 // Trystero 用公共 BitTorrent tracker 做信令，连上之后牌局数据走 WebRTC
 // 直连，不经过任何服务器。房间码就是邀请凭证。
 
-import { joinRoom, selfId } from '../vendor/trystero/torrent.js?v=20261128d';
+import { joinRoom, selfId } from '../vendor/trystero/torrent.js?v=20261128e';
 
 export const APP_ID = 'texas-holdem-dorm-v1';
 
@@ -12,6 +12,7 @@ export const RELAY_URLS = [
   'wss://tracker.webtorrent.dev',
   'wss://tracker.openwebtorrent.com',
   'wss://tracker.btorrent.xyz',
+  'wss://tracker.files.fm:7073/announce',
 ];
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';

@@ -9,14 +9,14 @@
 // 断线策略：一手牌里只要有人掉线，就由新房主宣布本手作废、筹码退回，
 // 等大家回到大厅状态后再开下一手。这样不会出现"少一个人的洗牌链"。
 
-import { Hand } from './engine.js?v=20261128d';
+import { Hand } from './engine.js?v=20261128e';
 import {
   ShuffleNode, cardPlanForOrder, commitmentOf, verifyDeal,
   bytesToHex, hexToBytes,
-} from './shuffle.js?v=20261128d';
-import { sha256Hex } from './sha256.js?v=20261128d';
-import { openRoom, randomToken } from './net.js?v=20261128d';
-import { EMOJI_IDS, TAUNT_IDS } from './interact.js?v=20261128d';
+} from './shuffle.js?v=20261128e';
+import { sha256Hex } from './sha256.js?v=20261128e';
+import { openRoom, randomToken } from './net.js?v=20261128e';
+import { EMOJI_IDS, TAUNT_IDS } from './interact.js?v=20261128e';
 
 export const SEATS = [0, 1, 2, 3, 4];
 export const TURN_MS = 45000;
@@ -51,6 +51,7 @@ export class OnlineSession {
     this.onClosed = onClosed || (() => {});
 
     this.phase = 'connecting';
+    this.connectStartedAt = Date.now();
     this.seats = SEATS.map((seat) => ({ seat, clientId: null, name: '', online: false }));
     this.mySeat = null;
     this.adminSeat = null;
@@ -654,6 +655,14 @@ export class OnlineSession {
       });
       this.broadcast({ t: 'holeReady', handNo: this.handNo, dealInMs: DEAL_DELAY_MS });
       this.finishDeal();
+      // 房主自己的洗牌消息不会经过网络回调，必须在这里主动推进
+      // 换牌/公共牌的等待，否则会一直停在「结算中」。
+      // 放到微任务里，避免在 request() 的调用栈内重入 advancePending。
+      queueMicrotask(() => {
+        if (this.closed) return;
+        this.advancePending();
+        this.tryFinishPreDeal();
+      });
     };
 
     // 补上在 handStart 之前就收到的洗牌消息（承诺、发牌指令等）
@@ -1049,6 +1058,12 @@ export class OnlineSession {
             if (!this.node.expected.has(pos)) this.node.request(pos);
           }
         }
+        this.armStall();
+        return;
+      }
+      // 补牌位也可能和已经发出的牌重复，被协调者重发。必须等这批牌
+      // 定型后再写进引擎，否则引擎会拿到重发前的旧牌。
+      if (!this.boardSettled(p.needSwap)) {
         this.armStall();
         return;
       }

@@ -13,7 +13,7 @@
 // 信任模型：作弊只能发生在"我拿到牌后谎报"，且必然在审计阶段暴露。
 // 这是室友局的合理强度，远好于"房主说了算"。
 
-import { sha256Bytes, sha256Hex, toBytes, bytesToHex } from './sha256.js?v=20261128d';
+import { sha256Bytes, sha256Hex, toBytes, bytesToHex } from './sha256.js?v=20261128e';
 
 export const DECK_SIZE = 52;
 
@@ -154,6 +154,7 @@ export class ShuffleNode {
 
     this.started = false;
     this.expected = new Set();      // 协调者：尚未结算的 pos
+    this.batch = new Set();         // 协调者：这一轮新请求、还没有定型的 pos
     this.redealPasses = 0;
     this._resolving = false;
     this.errors = [];
@@ -183,6 +184,7 @@ export class ShuffleNode {
   request(pos) {
     const round = this.rounds.get(pos) ?? 0;
     this.rounds.set(pos, round);
+    this.batch.add(pos);
     this.expected.add(pos);
     this.hashes.delete(pos);
     this.myCards.delete(pos);
@@ -310,15 +312,26 @@ export class ShuffleNode {
       for (const positions of byHash.values()) {
         if (positions.length < 2) continue;
         positions.sort((a, b) => a - b);
-        redeal.push(...positions.slice(1)); // 保留靠前的，其余的重新发
+        // 只有这一轮刚请求、还没交付的牌位可以重发。已经发到玩家手里的
+        // 牌绝不能事后改掉：引擎已经用旧牌开局，客户端再收到新牌就会出现
+        // “公共牌和底牌是同一张”的重复。
+        const fresh = positions.filter((pos) => this.batch.has(pos));
+        if (!fresh.length) {
+          this.errors.push(`已定型的牌位出现重复：${positions.join(', ')}`);
+          continue;
+        }
+        const old = positions.filter((pos) => !this.batch.has(pos));
+        redeal.push(...(old.length ? fresh : fresh.slice(1)));
       }
 
       if (redeal.length === 0) {
+        this.batch.clear();
         this.onSettled?.();
         return;
       }
 
       redeal.sort((a, b) => a - b);
+      this.batch = new Set(redeal);
       for (const pos of redeal) {
         const round = (this.rounds.get(pos) ?? 0) + 1;
         this.rounds.set(pos, round);
