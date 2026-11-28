@@ -453,11 +453,11 @@ class Game {
       p.folded && !out ? 'folded' : '', out ? 'out' : ''].filter(Boolean).join(' ');
 
     let badge = '';
-    if (p.allIn) badge = '<span class="badge allin">ALL IN</span>';
+    if (p.allIn) badge = '<span class="badge allin">全下</span>';
     else if (out) badge = '';
-    else if (h.dealerSeat === seat) badge = '<span class="badge">D</span>';
-    else if (h.sbSeat === seat) badge = '<span class="badge blind">SB</span>';
-    else if (h.bbSeat === seat) badge = '<span class="badge blind">BB</span>';
+    else if (h.dealerSeat === seat) badge = '<span class="badge">庄</span>';
+    else if (h.sbSeat === seat) badge = '<span class="badge blind">小盲</span>';
+    else if (h.bbSeat === seat) badge = '<span class="badge blind">大盲</span>';
 
     const reveal = h.complete && !p.folded && (!this.online || this.online.cardsRevealed(seat));
     const cards = p.hole.length
@@ -480,9 +480,9 @@ class Game {
         : `${cardHTML(null)}${cardHTML(null)}`;
       let meBadge = '';
       if (!out) {
-        if (h.dealerSeat === seat) meBadge = '<em class="me-badge">D</em>';
-        else if (h.sbSeat === seat) meBadge = '<em class="me-badge blind">SB</em>';
-        else if (h.bbSeat === seat) meBadge = '<em class="me-badge blind">BB</em>';
+        if (h.dealerSeat === seat) meBadge = '<em class="me-badge">庄</em>';
+        else if (h.sbSeat === seat) meBadge = '<em class="me-badge blind">小盲</em>';
+        else if (h.bbSeat === seat) meBadge = '<em class="me-badge blind">大盲</em>';
       }
       return `<div class="${cls}" data-seat="${visual}">
         <div class="box">
@@ -491,7 +491,7 @@ class Game {
             <div class="me-name"><span>${esc(p.name)}</span>${meBadge}</div>
             <div class="me-stack">${fmt(p.stack)}</div>
           </div>
-          ${p.allIn ? '<span class="badge allin">ALL IN</span>' : ''}
+          ${p.allIn ? '<span class="badge allin">全下</span>' : ''}
         </div>
       </div>`;
     }
@@ -1649,12 +1649,6 @@ function showSettings(game, opts = {}) {
 const saved = loadSave();
 const game = new Game(saved);
 syncCardSkin(game.profile);
-
-// 加注面板打开时让出自己的牌，避免小屏被面板盖住
-const raisePanelEl = $('raisePanel');
-new MutationObserver(() => {
-  document.body.classList.toggle('raising', !raisePanelEl.hidden);
-}).observe(raisePanelEl, { attributes: true, attributeFilter: ['hidden'] });
 
 $('menuBtn').addEventListener('click', () => {
   if (online) showOnlineMenu(online);

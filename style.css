@@ -35,10 +35,16 @@ body {
   user-select: none;
 }
 
-#app {
+#stage {
   position: relative;
   width: min(100%, 980px);
   height: min(100dvh, 620px);
+}
+
+#app {
+  position: relative;
+  width: 100%;
+  height: 100%;
   overflow: hidden;
   isolation: isolate;
 }
@@ -1387,116 +1393,78 @@ body {
   .dealing-sheet h2 { margin-top: 10px; }
 }
 
-/* ---------- 竖屏 ---------- */
-@media (orientation: portrait) {
-  :root {
-    --card-w: clamp(44px, 14vw, 64px);
-    --sm-w: clamp(24px, 7.6vw, 34px);
-  }
-
-  #app { width: 100%; height: 100dvh; }
-
-  /* 牌桌：竖向椭圆，自己固定在底部 */
-  .seat[data-seat="0"] { --x: 50%; --y: 78%; }
-  .seat[data-seat="1"] { --x: 24%; --y: 58%; }
-  .seat[data-seat="2"] { --x: 28%; --y: 20%; }
-  .seat[data-seat="3"] { --x: 72%; --y: 20%; }
-  .seat[data-seat="4"] { --x: 76%; --y: 58%; }
-
-  .bet[data-seat="0"] { --x: 50%; --y: 68%; }
-  .bet[data-seat="1"] { --x: 27%; --y: 52%; }
-  .bet[data-seat="2"] { --x: 37%; --y: 30%; }
-  .bet[data-seat="3"] { --x: 63%; --y: 30%; }
-  .bet[data-seat="4"] { --x: 73%; --y: 52%; }
-
-  .center { top: 42%; }
-
-  .hand-info {
-    top: calc(8px + env(safe-area-inset-top));
+/* ---------- 手机竖屏：不重排界面，直接把横屏舞台转 90° ---------- */
+/* 电脑和手机横屏都走原来的横屏布局；手机竖屏时把整个舞台旋转，
+   用户把手机横过来后媒体查询失效，自动回到正常横屏。 */
+@media (orientation: portrait) and (max-width: 1100px) {
+  #stage {
+    position: fixed;
+    top: 50%;
     left: 50%;
-    bottom: auto;
-    transform: translateX(-50%);
-    font-size: 10px;
-    white-space: nowrap;
+    width: 100vh;
+    height: 100vw;
+    width: 100dvh;
+    height: 100dvw;
+    transform: translate(-50%, -50%) rotate(90deg);
+    transform-origin: center;
   }
-  .turn-banner {
-    top: calc(32px + env(safe-area-inset-top));
-    max-width: calc(100% - 110px);
-    padding: 5px 12px;
-    font-size: 11.5px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  #app { width: 100%; height: 100%; }
+
+  /* 旋转后舞台的“高”= 屏幕宽，“宽”= 屏幕高；下面把原来的 vh/vw 互换 */
+  :root {
+    --card-w: clamp(42px, 14.5vw, 64px);
+    --sm-w: clamp(23px, 8.4vw, 34px);
   }
 
-  .action-bar {
-    left: calc(10px + env(safe-area-inset-left));
-    right: calc(10px + env(safe-area-inset-right));
-    bottom: calc(10px + env(safe-area-inset-bottom));
-    width: auto;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 6px;
-  }
-  .action-bar button { height: 44px; padding: 0 3px; font-size: 12px; }
-  .action-bar button.call { font-size: 12.5px; }
-
-  .raise-panel {
-    left: calc(10px + env(safe-area-inset-left));
-    right: calc(10px + env(safe-area-inset-right));
-    bottom: calc(10px + env(safe-area-inset-bottom));
-    width: auto;
-    padding: 9px 12px 10px;
-  }
-  .raise-head { margin-bottom: 0; }
-  .raise-head strong { font-size: 19px; }
-  #raiseRange { margin-bottom: 6px; }
-  .raise-presets { gap: 4px; margin-bottom: 6px; }
-  .raise-presets button { padding: 4px 0; font-size: 10.5px; }
-
-  /* 竖屏里提示放在操作栏上方，别盖住顶部手数/轮次条 */
-  .toast {
-    top: auto;
-    bottom: calc(68px + env(safe-area-inset-bottom));
-    max-width: calc(100% - 32px);
-    text-align: center;
-  }
-
-  /* 加注时把自己的牌和筹码往上让，面板不遮牌 */
-  body.raising .seat[data-seat="0"] { --y: 72%; }
-  body.raising .bet[data-seat="0"] { --y: 62%; }
-
-  /* 大厅：品牌在上，按钮在下 */
-  .lobby-inner {
-    flex-direction: column;
-    gap: 14px;
-    width: min(88%, 340px);
-    padding: 18px 0;
-  }
-  .lobby-left { flex: none; }
-  .lobby-right { flex: none; width: 100%; max-width: none; }
-  .lobby h1 { font-size: clamp(38px, 11vw, 48px); margin-top: 4px; }
-  .brand-line { margin-top: 5px; }
-  .card-fan { margin-bottom: 2px; }
-
-  /* 等待室：邀请信息在上，座位和操作在下 */
-  .room-wait {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 14px;
-    width: min(88%, 340px);
-  }
-  .waiting-left, .waiting-right { flex: none; width: 100%; max-width: none; }
-  .waiting-code { font-size: clamp(36px, 10vw, 46px); }
+  .sheet { max-height: 92vw; }
+  .lobby-inner { gap: clamp(16px, 5vh, 64px); }
+  .lobby h1 { font-size: clamp(28px, 7.6vw, 46px); }
+  .room-wait { width: min(340px, 44vh); gap: clamp(16px, 4.5vh, 48px); }
+  .waiting-code { font-size: clamp(32px, 8vw, 54px); }
 }
 
-@media (orientation: portrait) and (max-height: 650px) {
+/* 旋转后，视口宽度不再等于舞台宽度；把按宽度的断点改用屏幕高度判断 */
+@media (orientation: portrait) and (max-width: 1100px) and (min-height: 561px) {
+  .field-row { grid-template-columns: 1fr 1fr; }
+}
+
+@media (orientation: portrait) and (max-width: 1100px) and (min-height: 640px) {
+  .result-sheet { width: min(660px, 100%); }
+  .result-rows { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; }
+  .shop-sheet { width: min(720px, 100%); }
+  .shop-cols { display: grid; grid-template-columns: 1.12fr 1fr; gap: 0 16px; align-items: start; }
+  .shop-grid { grid-template-columns: repeat(2, 1fr); }
+  .shop-item { flex-direction: row; gap: 9px; padding: 7px 9px 7px 7px; text-align: left; }
+  .shop-item .sinfo { display: flex; flex-direction: column; gap: 2px; }
+  .shop-item .sname { font-size: 12px; }
+}
+
+/* 旋转后，屏幕宽度就是舞台高度；矮屏的紧凑规则改用屏幕宽度判断 */
+@media (orientation: portrait) and (max-width: 360px) {
+  .action-bar button { height: 38px; font-size: 12px; }
+  .seat-cards .card.sm { width: 26px; height: 37px; }
+  .pot { height: 26px; }
+}
+
+@media (orientation: portrait) and (max-width: 350px) {
   .brand-line { display: none; }
-  .lobby-inner { gap: 9px; padding: 8px 0; }
-  .lobby h1 { font-size: 38px; }
-  .lobby-btn-row .lobby-btn { height: 50px; }
-  .lobby-profile { height: 42px; }
+  .card-fan { height: calc(var(--card-h) * .7); }
+  .lobby-btn { height: 48px; }
   .lobby-tile { height: 42px; }
-  .waiting-code { font-size: 34px; }
-  .room-wait { gap: 9px; }
-  .waiting-seats { gap: 4px; }
-  .wseat { height: 34px; }
+}
+
+@media (orientation: portrait) and (max-width: 400px) {
+  .shop-line small { display: none; }
+  .shop-item { padding: 6px 5px 5px; }
+  .shop-item .card.sm { width: calc(var(--sm-w) * 1.08); height: calc(var(--sm-h) * 1.08); }
+  .sheet-head { margin-bottom: 6px; }
+  .field { margin-bottom: 6px; }
+  .field input { height: 34px; }
+  .waiting-code { font-size: 30px; }
+  .waiting-seats { gap: 3px; }
+  .wseat { height: 33px; }
+  .lobby-btn-row .lobby-btn { height: 50px; }
+  .waiting-actions button { height: 40px; }
+  .dealing-sheet { padding: 18px; }
+  .dealing-sheet h2 { margin-top: 10px; }
 }
