@@ -178,6 +178,32 @@ body {
 .card.peekable:hover { transform: translateY(-3px); }
 .card.peekable:active { transform: translateY(-1px) scale(.97); }
 
+/* 换牌选牌 */
+.card.swapable { cursor: pointer; transition: transform .14s ease, box-shadow .14s ease, filter .14s ease; }
+.card.swapable:hover { transform: translateY(-4px); box-shadow: 0 2px 6px rgba(0, 0, 0, .45), 0 0 0 1px rgba(232, 192, 106, .55); }
+.card.swapable:active { transform: translateY(-1px) scale(.97); }
+.card.swap-pick {
+  transform: translateY(-7px);
+  box-shadow: 0 0 0 2px var(--red), 0 8px 22px -8px rgba(0, 0, 0, .9), 0 0 18px rgba(224, 87, 76, .45);
+  filter: brightness(1.04);
+}
+.card.swap-pick::after {
+  content: "换";
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--red);
+  color: #2a0b08;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+}
+
 .card.back {
   background: repeating-linear-gradient(45deg, #1b4d68 0 4px, #143d53 4px 8px);
   box-shadow: 0 2px 6px rgba(0, 0, 0, .45), inset 0 0 0 2px #e9e2d0, inset 0 0 0 4px rgba(0, 0, 0, .18);
@@ -269,6 +295,24 @@ button.avatar {
   font-variant-numeric: tabular-nums;
   flex: none;
 }
+.swap-tag {
+  flex: none;
+  font-style: normal;
+  font-size: 9px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 999px;
+  color: #ffc9c3;
+  background: rgba(224, 87, 76, .16);
+  border: 1px solid rgba(224, 87, 76, .3);
+  white-space: nowrap;
+}
+.swap-tag.live {
+  color: var(--gold);
+  background: rgba(232, 192, 106, .14);
+  border-color: rgba(232, 192, 106, .38);
+  animation: pulse 1.2s ease-in-out infinite;
+}
 
 .seat-cards { display: flex; gap: 3px; }
 
@@ -345,7 +389,7 @@ button.avatar {
   gap: 5px;
   font-size: 11.5px;
   color: var(--muted);
-  max-width: 96px;
+  max-width: 128px;
 }
 .me-name span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .me-badge {
@@ -491,11 +535,16 @@ button.avatar {
   z-index: 6;
 }
 #interactBtn {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
   color: var(--gold);
-  border-color: rgba(232, 192, 106, .26);
-  background: rgba(20, 34, 25, .72);
+  border-color: rgba(232, 192, 106, .4);
+  background: rgba(20, 34, 25, .82);
+  box-shadow: 0 0 0 1px rgba(232, 192, 106, .08), 0 6px 18px -8px rgba(0, 0, 0, .9);
 }
-#interactBtn:hover { color: #ffe3a8; border-color: rgba(232, 192, 106, .5); }
+#interactBtn:hover { color: #ffe3a8; border-color: rgba(232, 192, 106, .65); background: rgba(28, 45, 33, .92); }
+#interactBtn svg { width: 22px; height: 22px; }
 .icon-btn svg { width: 16px; height: 16px; display: block; }
 
 .hand-info {
@@ -625,6 +674,65 @@ button.avatar {
   border-radius: 50%;
   background: var(--gold);
   animation: pulse 1.1s ease-in-out infinite;
+}
+
+/* ---------- 换牌面板 ---------- */
+.swap-ui {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px 10px;
+  border-radius: 14px;
+  background: rgba(8, 20, 14, .94);
+  border: 1px solid rgba(232, 192, 106, .3);
+  box-shadow: 0 18px 44px -18px rgba(0, 0, 0, .95), 0 0 26px rgba(232, 192, 106, .08);
+  backdrop-filter: blur(8px);
+  animation: rise .18s ease both;
+}
+.swap-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.swap-head strong { font-size: 13px; color: var(--gold); letter-spacing: .04em; }
+.swap-head span { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.swap-pickline {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.3;
+}
+.swap-pickline.picked { color: #ffc9c3; font-weight: 600; }
+.swap-guide {
+  font-size: 9.5px;
+  line-height: 1.35;
+  color: rgba(131, 160, 148, .78);
+}
+.swap-btns { display: grid; grid-template-columns: .85fr 1.4fr; gap: 7px; margin-top: 1px; }
+.swap-btns button {
+  min-width: 0;
+  height: 38px;
+  padding: 0 8px;
+  border-radius: 11px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: transform .1s, filter .15s;
+}
+.swap-btns button:active { transform: scale(.96); }
+.swap-btns button:disabled { opacity: .35; cursor: default; }
+.swap-pass {
+  color: #ffb0a8;
+  background: rgba(14, 30, 22, .9);
+  border: 1px solid rgba(224, 87, 76, .34);
+}
+.swap-go {
+  color: #241a06;
+  background: linear-gradient(180deg, #edc978, #cf9f47);
+  border: none;
 }
 
 /* ---------- 加注面板 ---------- */
@@ -764,6 +872,8 @@ button.avatar {
   gap: 8px;
 }
 .pref-grid .pref-row { min-width: 0; }
+.pref-grid.single { grid-template-columns: 1fr; margin-top: 10px; }
+.pref-grid.single .pref-row { margin-top: 0; }
 .pref-note {
   margin-top: 5px;
   font-size: 10px;
@@ -929,6 +1039,13 @@ button.avatar {
   gap: 4px;
   justify-content: center;
   margin-bottom: 12px;
+}
+.swap-result-note {
+  margin: -4px 0 10px;
+  text-align: center;
+  font-size: 10px;
+  color: rgba(232, 192, 106, .72);
+  letter-spacing: .03em;
 }
 
 .sheet .primary-btn {
@@ -1637,6 +1754,7 @@ button.avatar {
   .dealing-sheet h2 { margin-top: 10px; }
   .pref-note { display: none; }
   .pref-row { margin-top: 6px; padding: 6px 10px; }
+  .pref-grid { grid-template-columns: repeat(3, 1fr); }
   .sheet { padding: 10px 16px 8px; }
   .sheet-head { margin-bottom: 5px; }
   .field { margin-bottom: 4px; }
@@ -1727,7 +1845,7 @@ button.avatar {
   .sheet-foot { margin-top: 6px; }
   .form-actions button { height: 38px; }
   .pref-row { margin-top: 6px; padding: 6px 10px; }
-  .pref-grid { gap: 6px; }
+  .pref-grid { gap: 6px; grid-template-columns: repeat(3, 1fr); }
   .pref-grid .pref-row { padding: 6px 8px; gap: 6px; }
   .pref-grid .switch { width: 38px; height: 22px; }
   .pref-grid .switch span { width: 14px; height: 14px; }

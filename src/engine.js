@@ -14,12 +14,24 @@ const STREETS = ['preflop', 'flop', 'turn', 'river'];
  *   h.result                    // 结束后结算结果
  */
 export class Hand {
-  constructor({ players, dealerSeat, smallBlind = 10, bigBlind = 20, ante = 0, deck }) {
+  constructor({ players, dealerSeat, smallBlind = 10, bigBlind = 20, ante = 0, deck, swapEnabled = false }) {
     if (!Array.isArray(deck) || deck.length < 52) throw new Error('需要 52 张牌的牌堆');
 
     this.smallBlind = smallBlind;
     this.bigBlind = bigBlind;
     this.ante = Math.max(0, Math.floor(ante));
+    // 换牌：翻牌前下注结束后，每人最多换 2 张，每张 1 个大盲。
+    // 默认关闭，保证联机旧协议和已有测试不受影响；单机由房间设置显式打开。
+    this.swapEnabled = !!swapEnabled;
+    this.swapFee = this.bigBlind;
+    this.phase = 'betting'; // betting | swap
+    this.swapDone = !this.swapEnabled;
+    this.swapUsed = {};
+    this.swapQueue = [];
+    this.swapIdx = -1;
+    this.discarded = [];
+    this._boardReserve = null;
+    this._boardReservePos = 0;
     this._deck = deck.slice();
     this._deckPos = 0;
 
@@ -36,6 +48,8 @@ export class Hand {
       allIn: false,
       bet: 0,
       totalContributed: 0,
+      swapPaid: 0,
+      swapped: 0,
       acted: false,
       sittingOut: !!p.sittingOut,
     }));
@@ -80,6 +94,13 @@ export class Hand {
 
     this._dealHoleCards();
 
+    // 换牌局先把 5 张公共牌锁在牌堆的固定位置，之后补牌从它们后面抽。
+    // 这样无论换几张，公共牌都不会被挪动，也为后面的联机审计留好位置。
+    if (this.swapEnabled) {
+      this._boardReserve = [];
+      for (let i = 0; i < 5; i++) this._boardReserve.push(this._draw());
+    }
+
     // 翻牌前从大盲左手边开始
     const firstToAct = n === 2
       ? this.sbSeat
@@ -91,7 +112,7 @@ export class Hand {
   // ---------- 查询 ----------
 
   get pot() {
-    return this.players.reduce((s, p) => s + p.totalContributed, 0);
+    return this.players.reduce((s, p) => s + p.totalContributed + p.swapPaid, 0);
   }
 
   _idx(seat) {
@@ -113,7 +134,7 @@ export class Hand {
 
   legalActions(seat) {
     const p = this.bySeat.get(seat);
-    if (!p || this.complete || this.actor !== seat) return [];
+    if (!p || this.complete || this.phase !== 'betting' || this.actor !== seat) return [];
     const out = [{ type: 'fold' }];
     if (p.bet === this.currentBet) {
       out.push({ type: 'check' });
@@ -132,6 +153,7 @@ export class Hand {
 
   act(seat, action) {
     if (this.complete) throw new Error('本手已结束');
+    if (this.phase !== 'betting') throw new Error('现在是换牌阶段');
     if (seat !== this.actor) throw new Error('还没轮到该玩家');
     const p = this.bySeat.get(seat);
     if (!p || p.folded || p.allIn) throw new Error('该玩家无法行动');
@@ -201,6 +223,157 @@ export class Hand {
     this._resolveFrom(seat, false);
   }
 
+  // ---------- 换牌 ----------
+
+  /** 当前换牌人可选的张数；不是换牌人时返回 null */
+  swapOptions(seat) {
+    if (this.complete || this.phase !== 'swap' || this.actor !== seat) return null;
+    const p = this.bySeat.get(seat);
+    if (!p || p.folded || p.allIn) return null;
+    const used = this.swapUsed[seat] || 0;
+    const remaining = Math.max(0, 2 - used);
+    const maxCards = Math.min(remaining, Math.floor(p.stack / this.swapFee), p.hole.length);
+    return {
+      used,
+      remaining,
+      maxCards,
+      fee: this.swapFee,
+      canPass: true,
+      canSwap1: maxCards >= 1,
+      canSwap2: maxCards >= 2,
+    };
+  }
+
+  /**
+   * 换牌。indices 传 [] 表示停/不换。
+   * 第一次换 1 张后仍然轮到自己，可以再换 1 张或停；
+   * 一次换 2 张，或累计换满 2 张后立即锁定。
+   */
+  swap(seat, indices) {
+    if (this.complete) throw new Error('本手已结束');
+    if (!this.swapEnabled) throw new Error('本局没有开启换牌');
+    if (this.phase !== 'swap') throw new Error('现在不是换牌阶段');
+    if (seat !== this.actor) throw new Error('还没轮到该玩家换牌');
+    const p = this.bySeat.get(seat);
+    if (!p || p.folded || p.allIn) throw new Error('该玩家不能换牌');
+    if (!Array.isArray(indices)) throw new Error('换牌张数无效');
+
+    const list = indices.map(Number);
+    if (new Set(list).size !== list.length) throw new Error('不能重复选择同一张牌');
+    if (list.length > 2) throw new Error('一次最多换两张');
+
+    const used = this.swapUsed[seat] || 0;
+    if (used + list.length > 2) throw new Error('每人最多换两张');
+
+    if (list.length === 0) {
+      this.lastAction = { seat, type: 'swap-pass' };
+      this._advanceSwap();
+      return { count: 0, fee: 0, discarded: [] };
+    }
+
+    for (const i of list) {
+      if (!Number.isInteger(i) || i < 0 || i >= p.hole.length) throw new Error('要换的底牌不存在');
+    }
+
+    const fee = list.length * this.swapFee;
+    if (p.stack < fee) throw new Error(`换牌需要 ${fee} 筹码`);
+
+    p.stack -= fee;
+    p.swapPaid += fee;
+    if (p.stack === 0) {
+      p.allIn = true;
+      p.acted = true;
+    }
+
+    const sorted = [...list].sort((a, b) => a - b);
+    const discarded = [];
+    for (const i of sorted) {
+      discarded.push(p.hole[i]);
+      p.hole[i] = this._draw();
+    }
+    this.discarded.push(...discarded);
+    p.swapped += sorted.length;
+    this.swapUsed[seat] = used + sorted.length;
+    this.lastAction = { seat, type: 'swap', count: sorted.length, fee, cards: sorted };
+
+    if (this.swapUsed[seat] >= 2 || p.allIn || p.stack < this.swapFee) {
+      this._advanceSwap();
+    } else {
+      this.actor = seat;
+    }
+    return { count: sorted.length, fee, discarded };
+  }
+
+  /** 停手/超时：不换或结束第二次换牌机会 */
+  swapPass(seat) {
+    return this.swap(seat, []);
+  }
+
+  swapTimeout(seat) {
+    return this.swapPass(seat);
+  }
+
+  _beginSwapRound() {
+    this.phase = 'swap';
+    this._resetStreet();
+
+    const n = this.order.length;
+    const dIdx = this._idx(this.dealerSeat);
+    this.swapQueue = [];
+    for (let k = 1; k <= n; k++) {
+      const seat = this.order[(dIdx + k) % n];
+      const p = this.bySeat.get(seat);
+      if (!p || p.folded || p.allIn) continue;
+      if (p.stack < this.swapFee) continue;
+      this.swapQueue.push(seat);
+    }
+    this.swapIdx = -1;
+    this.actor = null;
+
+    if (!this.swapQueue.length) {
+      this._finishSwapRound();
+      return;
+    }
+    this._advanceSwap();
+  }
+
+  _advanceSwap() {
+    for (let i = this.swapIdx + 1; i < this.swapQueue.length; i++) {
+      const seat = this.swapQueue[i];
+      const p = this.bySeat.get(seat);
+      if (!p || p.folded || p.allIn) continue;
+      if ((this.swapUsed[seat] || 0) >= 2) continue;
+      if (p.stack < this.swapFee) continue;
+      this.swapIdx = i;
+      this.actor = seat;
+      return;
+    }
+    this.actor = null;
+    this._finishSwapRound();
+  }
+
+  _finishSwapRound() {
+    this.phase = 'betting';
+    this.swapDone = true;
+    this.actor = null;
+
+    if (this.street === 'river') {
+      this._showdown();
+      return;
+    }
+
+    this._dealNextStreet();
+    if (this.ableToAct().length <= 1) {
+      while (this.street !== 'river') this._dealNextStreet();
+      this._showdown();
+      return;
+    }
+
+    this._resetStreet();
+    const fromSeat = this.order[(this._idx(this.dealerSeat) + 1) % this.order.length];
+    this._resolveFrom(fromSeat, true);
+  }
+
   _reopen(raiser) {
     for (const q of this.players) {
       if (q === raiser || q.folded || q.allIn) continue;
@@ -257,6 +430,12 @@ export class Hand {
         return;
       }
 
+      // 翻牌前下注结束：先进入换牌，再发翻牌
+      if (this.street === 'preflop' && this.swapEnabled && !this.swapDone) {
+        this._beginSwapRound();
+        return;
+      }
+
       // 本轮下注结束
       if (this.street === 'river') {
         this._showdown();
@@ -302,10 +481,19 @@ export class Hand {
     const i = STREETS.indexOf(this.street);
     this.street = STREETS[i + 1];
     if (this.street === 'flop') {
-      this.board.push(this._draw(), this._draw(), this._draw());
+      this.board.push(this._drawBoard(), this._drawBoard(), this._drawBoard());
     } else {
-      this.board.push(this._draw());
+      this.board.push(this._drawBoard());
     }
+  }
+
+  _drawBoard() {
+    if (this._boardReserve) {
+      const c = this._boardReserve[this._boardReservePos++];
+      if (c == null) throw new Error('预留公共牌已用完');
+      return c;
+    }
+    return this._draw();
   }
 
   _draw() {
@@ -346,6 +534,9 @@ export class Hand {
       if (amount > 0) awards.set(winner.seat, (awards.get(winner.seat) || 0) + amount);
     }
 
+    const fees = this._swapFeeTotal();
+    if (fees > 0) awards.set(winner.seat, (awards.get(winner.seat) || 0) + fees);
+
     this._applyAwards(awards);
     this.complete = true;
     this.actor = null;
@@ -353,7 +544,7 @@ export class Hand {
       type: 'fold',
       winners: [winner.seat],
       awards: Object.fromEntries(awards),
-      pots: [],
+      pots: fees > 0 ? [{ amount: fees, eligible: [winner.seat], winners: [winner.seat], kind: 'swap' }] : [],
       showdown: null,
     };
   }
@@ -380,6 +571,27 @@ export class Hand {
 
     const { pots, awards } = settlePots(contributions, this.dealerSeat, scoreOf);
 
+    // 换牌费是死钱：全部并入主池，由主池赢家拿走，不会因为没人跟注而退回。
+    const fees = this._swapFeeTotal();
+    if (fees > 0) {
+      const mainWinners = pots[0]?.winners?.length
+        ? pots[0].winners
+        : this.livePlayers().map((p) => p.seat);
+      if (mainWinners.length) {
+        const feeAwards = new Map();
+        this._splitAwards(fees, mainWinners, feeAwards);
+        for (const [seat, amount] of feeAwards) {
+          awards.set(seat, (awards.get(seat) || 0) + amount);
+        }
+        pots.push({
+          amount: fees,
+          eligible: mainWinners.slice(),
+          winners: mainWinners.slice(),
+          kind: 'swap',
+        });
+      }
+    }
+
     this._applyAwards(awards);
 
     this.complete = true;
@@ -403,6 +615,28 @@ export class Hand {
     };
   }
 
+  _swapFeeTotal() {
+    return this.players.reduce((s, p) => s + (p.swapPaid || 0), 0);
+  }
+
+  _splitAwards(amount, winners, awards) {
+    const allSeats = this.players.map((p) => p.seat).sort((a, b) => a - b);
+    const order = (seat) => {
+      const i = allSeats.indexOf(seat);
+      const d = allSeats.indexOf(this.dealerSeat);
+      if (i < 0 || d < 0) return Number.MAX_SAFE_INTEGER;
+      return (i - d - 1 + allSeats.length) % allSeats.length;
+    };
+    const ordered = [...winners].sort((a, b) => order(a) - order(b));
+    const base = Math.floor(amount / ordered.length);
+    let remainder = amount - base * ordered.length;
+    for (const seat of ordered) {
+      let gain = base;
+      if (remainder > 0) { gain += 1; remainder -= 1; }
+      awards.set(seat, (awards.get(seat) || 0) + gain);
+    }
+  }
+
   _applyAwards(awards) {
     for (const [seat, amount] of awards) {
       const p = this.bySeat.get(seat);
@@ -414,12 +648,18 @@ export class Hand {
   abortRefund(reason = 'disconnect') {
     if (this.complete) return false;
     for (const p of this.players) {
-      p.stack += p.totalContributed;
+      p.stack += p.totalContributed + p.swapPaid;
       p.totalContributed = 0;
+      p.swapPaid = 0;
+      p.swapped = 0;
       p.bet = 0;
       p.acted = true;
     }
     this.currentBet = 0;
+    this.phase = 'betting';
+    this.swapDone = true;
+    this.swapQueue = [];
+    this.swapIdx = -1;
     this.complete = true;
     this.actor = null;
     this.result = { type: 'abort', winners: [], awards: {}, pots: [], showdown: null, reason };
@@ -445,6 +685,16 @@ export class Hand {
       smallBlind: this.smallBlind,
       bigBlind: this.bigBlind,
       ante: this.ante,
+      swapEnabled: this.swapEnabled,
+      swapFee: this.swapFee,
+      phase: this.phase,
+      swapDone: this.swapDone,
+      swapUsed: { ...this.swapUsed },
+      swapQueue: this.swapQueue.slice(),
+      swapIdx: this.swapIdx,
+      discarded: this.discarded.slice(),
+      boardReserve: this._boardReserve ? this._boardReserve.slice() : null,
+      boardReservePos: this._boardReservePos,
       deck: this._deck.slice(),
       deckPos: this._deckPos,
       board: this.board.slice(),
@@ -469,12 +719,27 @@ export class Hand {
     h.smallBlind = snap.smallBlind;
     h.bigBlind = snap.bigBlind;
     h.ante = snap.ante ?? 0;
+    h.swapEnabled = !!snap.swapEnabled;
+    h.swapFee = snap.swapFee ?? h.bigBlind;
+    h.phase = snap.phase || 'betting';
+    h.swapDone = snap.swapDone ?? !h.swapEnabled;
+    h.swapUsed = { ...(snap.swapUsed || {}) };
+    h.swapQueue = (snap.swapQueue || []).slice();
+    h.swapIdx = snap.swapIdx ?? -1;
+    h.discarded = (snap.discarded || []).slice();
+    h._boardReserve = snap.boardReserve ? snap.boardReserve.slice() : null;
+    h._boardReservePos = snap.boardReservePos ?? 0;
     h._deck = snap.deck.slice();
     h._deckPos = snap.deckPos;
     h.board = snap.board.slice();
     h.street = snap.street;
     h.burned = false;
-    h.players = snap.players.map((p) => ({ ...p, hole: p.hole.slice() }));
+    h.players = snap.players.map((p) => ({
+      ...p,
+      hole: p.hole.slice(),
+      swapPaid: p.swapPaid ?? 0,
+      swapped: p.swapped ?? 0,
+    }));
     h.bySeat = new Map(h.players.map((p) => [p.seat, p]));
     h.order = snap.order.slice();
     h.dealerSeat = snap.dealerSeat;
