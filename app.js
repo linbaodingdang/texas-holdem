@@ -1662,11 +1662,7 @@ function setupOrientationHint() {
   const continueBtn = $('rotateContinue');
   if (!hint) return;
   let dismissed = false;
-  const isPortrait = () => {
-    if (window.innerWidth > window.innerHeight) return false;
-    if ((screen.orientation?.type || '').startsWith('landscape')) return false;
-    return true;
-  };
+  const isPortrait = () => window.innerHeight > window.innerWidth;
   const sync = () => { hint.hidden = dismissed || !isPortrait(); };
   window.addEventListener('resize', sync, { passive: true });
   window.addEventListener('orientationchange', sync, { passive: true });
