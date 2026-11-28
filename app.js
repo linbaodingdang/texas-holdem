@@ -1656,11 +1656,40 @@ async function requestLandscape() {
   } catch { /* iOS 等不支持锁屏，靠竖屏提示兜底 */ }
 }
 
+/** 横屏提示：CSS 判断之外再监听尺寸变化，并允许锁竖屏的浏览器手动进入 */
+function setupOrientationHint() {
+  const hint = document.querySelector('.rotate-hint');
+  const continueBtn = $('rotateContinue');
+  if (!hint) return;
+  let dismissed = false;
+  const isPortrait = () => {
+    if (window.innerWidth > window.innerHeight) return false;
+    if ((screen.orientation?.type || '').startsWith('landscape')) return false;
+    return true;
+  };
+  const sync = () => { hint.hidden = dismissed || !isPortrait(); };
+  window.addEventListener('resize', sync, { passive: true });
+  window.addEventListener('orientationchange', sync, { passive: true });
+  screen.orientation?.addEventListener?.('change', sync);
+  window.visualViewport?.addEventListener?.('resize', sync);
+  continueBtn?.addEventListener('click', async () => {
+    dismissed = true;
+    hint.hidden = true;
+    await requestLandscape();
+    setTimeout(sync, 500);
+    if (isPortrait()) {
+      game.toast('画面还没转过来：请关闭手机「旋转锁定」，或在系统浏览器中打开');
+    }
+  });
+  sync();
+}
+
 // ---------------- 启动 ----------------
 
 const saved = loadSave();
 const game = new Game(saved);
 syncCardSkin(game.profile);
+setupOrientationHint();
 
 $('menuBtn').addEventListener('click', () => {
   if (online) showOnlineMenu(online);
