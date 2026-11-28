@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 168">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#23637f"/>
+      <stop offset=".55" stop-color="#123f56"/>
+      <stop offset="1" stop-color="#081f2d"/>
+    </linearGradient>
+    <pattern id="lattice" width="14" height="14" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <path d="M0 0h14M0 0v14" stroke="#e9e2d0" stroke-opacity=".075" stroke-width=".7"/>
+    </pattern>
+    <radialGradient id="glow" cx=".5" cy=".4" r=".62">
+      <stop offset="0" stop-color="#9bd6ea" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#9bd6ea" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f6f0df"/>
+      <stop offset="1" stop-color="#cfc5aa"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="120" height="168" fill="url(#bg)"/>
+  <rect width="120" height="168" fill="url(#lattice)"/>
+  <rect width="120" height="168" fill="url(#glow)"/>
+
+  <rect x="5.5" y="5.5" width="109" height="157" rx="6" fill="none"
+        stroke="#eee6d2" stroke-opacity=".62" stroke-width="1.6"/>
+  <rect x="9.5" y="9.5" width="101" height="149" rx="3.5" fill="none"
+        stroke="#e8c06a" stroke-opacity=".32" stroke-width=".8"/>
+
+  <g fill="#e8c06a" fill-opacity=".6">
+    <path d="M60 14l3.2 4.8L60 23.6l-3.2-4.8z"/>
+    <path d="M60 144.4l3.2 4.8-3.2 4.8-3.2-4.8z"/>
+  </g>
+
+  <circle cx="60" cy="84" r="29" fill="#0a2b3b" fill-opacity=".5"/>
+  <circle cx="60" cy="84" r="29" fill="none" stroke="#e9e2d0" stroke-opacity=".22" stroke-width=".8"/>
+  <circle cx="60" cy="84" r="25" fill="none" stroke="#e8c06a" stroke-opacity=".18" stroke-width=".6"/>
+  <path d="M60 56C56 66 45 72 37 80C29 88 32 98 41 100C47 101 51 97 52 92C52 99 49 105 44 110L76 110C71 105 68 99 68 92C69 97 73 101 79 100C88 98 91 88 83 80C75 72 64 66 60 56Z"
+        fill="url(#ink)" fill-opacity=".9"/>
+</svg>

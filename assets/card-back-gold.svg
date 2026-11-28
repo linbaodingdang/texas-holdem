@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 168">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2=".9" y2="1">
+      <stop offset="0" stop-color="#7a241a"/>
+      <stop offset=".5" stop-color="#4e120c"/>
+      <stop offset="1" stop-color="#240504"/>
+    </linearGradient>
+    <pattern id="stripes" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <path d="M0 0v9" stroke="#e8c06a" stroke-opacity=".1" stroke-width=".6"/>
+    </pattern>
+    <radialGradient id="glow" cx=".5" cy=".42" r=".6">
+      <stop offset="0" stop-color="#f0b96a" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#f0b96a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffe3a8"/>
+      <stop offset=".55" stop-color="#e8c06a"/>
+      <stop offset="1" stop-color="#b97c32"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="120" height="168" fill="url(#bg)"/>
+  <g stroke="#f0cf8a" stroke-opacity=".085" stroke-width="1.2">
+    <path d="M60 132L-10 10M60 132L18-10M60 132L42-10M60 132L60-10M60 132L78-10M60 132L102-10M60 132L130 10"/>
+  </g>
+  <rect width="120" height="168" fill="url(#stripes)"/>
+  <rect width="120" height="168" fill="url(#glow)"/>
+
+  <rect x="5.5" y="5.5" width="109" height="157" rx="6" fill="none"
+        stroke="#f0cf8a" stroke-opacity=".72" stroke-width="1.6"/>
+  <rect x="9.5" y="9.5" width="101" height="149" rx="3.5" fill="none"
+        stroke="#f0cf8a" stroke-opacity=".26" stroke-width=".8"/>
+
+  <g fill="none" stroke="#f0cf8a" stroke-opacity=".48" stroke-width="1.1">
+    <path d="M14 30V14h16"/>
+    <path d="M90 14h16v16"/>
+    <path d="M106 138v16H90"/>
+    <path d="M30 154H14v-16"/>
+  </g>
+
+  <circle cx="60" cy="84" r="30" fill="#2b0705" fill-opacity=".45"/>
+  <circle cx="60" cy="84" r="30" fill="none" stroke="#f0cf8a" stroke-opacity=".4" stroke-width=".9"/>
+  <circle cx="60" cy="84" r="26.5" fill="none" stroke="#f0cf8a" stroke-opacity=".2" stroke-width=".6"/>
+  <path d="M60 56C56 66 45 72 37 80C29 88 32 98 41 100C47 101 51 97 52 92C52 99 49 105 44 110L76 110C71 105 68 99 68 92C69 97 73 101 79 100C88 98 91 88 83 80C75 72 64 66 60 56Z"
+        fill="url(#gold)"/>
+</svg>

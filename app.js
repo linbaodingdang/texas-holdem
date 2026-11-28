@@ -1,0 +1,1706 @@
+import {
+  makeDeck, shuffle, evaluateBest, describeHand,
+  RANKS, SUITS, SUIT_SYMBOL, rankOf, suitOf,
+} from './src/cards.js';
+import { Hand } from './src/engine.js';
+import { OnlineSession } from './src/online.js';
+import { makeRoomCode, inviteLink, ROOM_CODE_RE, randomToken } from './src/net.js';
+
+const SAVE_KEY = 'texas-holdem:v1';
+const SEATS = [0, 1, 2, 3, 4];
+const BOT_NAMES = ['小林', '阿杰', '大熊', '表姐'];
+const STREET_LABEL = { preflop: '翻牌前', flop: '翻牌', turn: '转牌', river: '河牌' };
+const NAME_RE = /^[一-龥]{1,6}$/;
+const DEFAULTS = { startStack: 2000, smallBlind: 10, bigBlind: 20, ante: 0 };
+
+let online = null;
+
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => Math.round(n).toLocaleString('zh-CN');
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// ---------------- 筹码可视化 ----------------
+
+const CHIP_DENOMS = [
+  { v: 1000, face: '#34343f', edge: '#d9d9e6' },
+  { v: 100, face: '#123f2a', edge: '#63d39a' },
+  { v: 25, face: '#6e1520', edge: '#ff8f86' },
+  { v: 5, face: '#123a63', edge: '#7cc0ff' },
+  { v: 1, face: '#6a5626', edge: '#f2d78d' },
+];
+
+function chipsFor(amount, max = 14) {
+  let left = Math.round(amount);
+  const out = [];
+  for (const d of CHIP_DENOMS) {
+    const n = Math.floor(left / d.v);
+    if (!n) continue;
+    left -= n * d.v;
+    for (let i = 0; i < Math.min(n, 6) && out.length < max; i++) out.push(d);
+  }
+  return out;
+}
+
+function chipStackHTML(amount, max = 14) {
+  const chips = chipsFor(amount, max);
+  if (!chips.length) return '';
+  const height = 24 + Math.max(0, chips.length - 1) * 4.5;
+  const discs = chips.map((d, i) =>
+    `<i class="chip" style="--i:${i};--face:${d.face};--edge:${d.edge}"></i>`).join('');
+  return `<div class="chip-stack" style="--h:${height}px">${discs}</div>`;
+}
+
+// ---------------- 牌面 ----------------
+
+const CARD_SKINS = [
+  { id: 'classic', name: '经典蓝', cls: '' },
+  { id: 'gold', name: '赤金', cls: 'back-gold' },
+  { id: 'bamboo', name: '墨竹', cls: 'back-bamboo' },
+  { id: 'night', name: '星夜', cls: 'back-night' },
+];
+let cardSkin = 'classic';
+
+function syncCardSkin(profile) {
+  const id = profile?.skin;
+  cardSkin = CARD_SKINS.some((s) => s.id === id) ? id : 'classic';
+}
+
+function setCardSkin(game, id) {
+  const skin = CARD_SKINS.find((s) => s.id === id);
+  if (!skin) return;
+  cardSkin = skin.id;
+  game.profile.skin = skin.id;
+  game.save();
+}
+
+function cardHTML(card, extra = '') {
+  if (card == null) {
+    const cls = CARD_SKINS.find((s) => s.id === cardSkin)?.cls || '';
+    return `<div class="card back ${cls} ${extra}"></div>`;
+  }
+  const red = suitOf(card) === 1 || suitOf(card) === 2;
+  return `<div class="card ${red ? 'red' : ''} ${extra}">
+    <span class="rank">${RANKS[rankOf(card)]}</span>
+    <span class="suit">${SUIT_SYMBOL[SUITS[suitOf(card)]]}</span>
+  </div>`;
+}
+
+// ---------------- 简易 AI ----------------
+
+function handStrength(p, board) {
+  if (!p.hole || p.hole.length < 2) return 0;
+  if (board.length === 0) {
+    const r1 = rankOf(p.hole[0]);
+    const r2 = rankOf(p.hole[1]);
+    const hi = Math.max(r1, r2);
+    const lo = Math.min(r1, r2);
+    let s;
+    if (r1 === r2) {
+      s = 0.66 + (r1 / 12) * 0.32;
+    } else {
+      s = ((hi * 13 + lo) / (12 * 13 + 11)) * 0.62;
+      if (suitOf(p.hole[0]) === suitOf(p.hole[1])) s += 0.07;
+      if (hi - lo <= 2) s += 0.05;
+      if (hi >= 10) s += 0.07;
+    }
+    return Math.min(0.98, s);
+  }
+  const ev = evaluateBest([...p.hole, ...board]);
+  return Math.min(0.98, 0.12 + ev.cat * 0.105 + ev.kickers[0] / 70);
+}
+
+function raiseTarget(hand, info) {
+  const want = hand.currentBet + Math.max(hand.minRaise, Math.round(hand.pot * 0.6));
+  return Math.min(info.max, Math.max(info.min, want));
+}
+
+function botDecide(hand, seat) {
+  const p = hand.bySeat.get(seat);
+  const legal = hand.legalActions(seat);
+  const canCheck = legal.some((a) => a.type === 'check');
+  const call = legal.find((a) => a.type === 'call');
+  const raise = legal.find((a) => a.type === 'raise');
+
+  const noisy = Math.max(0, Math.min(1, handStrength(p, hand.board) + (Math.random() - 0.5) * 0.16));
+  const potOdds = call ? call.amount / (hand.pot + call.amount) : 0;
+
+  if (canCheck) {
+    if (raise && noisy > 0.66 && Math.random() < 0.55) {
+      return { type: 'raise', amount: raiseTarget(hand, raise) };
+    }
+    return { type: 'check' };
+  }
+
+  if (noisy < 0.28 + potOdds * 0.6) return { type: 'fold' };
+  if (raise && noisy > 0.86 && Math.random() < 0.6) {
+    return { type: 'raise', amount: raiseTarget(hand, raise) };
+  }
+  return call ? { type: 'call' } : { type: 'fold' };
+}
+
+// ---------------- 存档 ----------------
+
+function loadSave() {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || data.v !== 1 || !data.game) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------- 游戏 ----------------
+
+class Game {
+  constructor(saved) {
+    this.profile = { name: '玩家', ...(saved?.profile || {}) };
+    this.settings = { ...DEFAULTS, ...(saved?.settings || {}) };
+    this.handNo = saved?.game?.handNo ?? 0;
+    this.dealerSeat = saved?.game?.dealerSeat ?? 0;
+    this.players = saved?.game?.players?.map((p) => ({ ...p })) || this.freshPlayers();
+    this.hand = saved?.game?.hand ? Hand.restore(saved.game.hand) : null;
+
+    this.raising = false;
+    this.raiseInfo = null;
+    this.raiseAmount = 0;
+    this.botTimer = null;
+    this._shownHole = new Set();
+    this._shownBoard = 0;
+    this.mySeat = 0;
+    this.mode = 'solo';
+    this.online = null;
+  }
+
+  freshPlayers() {
+    return SEATS.map((seat) => ({
+      seat,
+      name: seat === 0 ? this.profile.name : BOT_NAMES[seat - 1],
+      stack: this.settings.startStack,
+    }));
+  }
+
+  // ---------- 存档 ----------
+
+  save() {
+    if (this.mode === 'online') return; // 联机进度不写单机存档
+    const data = {
+      v: 1,
+      profile: this.profile,
+      settings: this.settings,
+      game: {
+        handNo: this.handNo,
+        dealerSeat: this.dealerSeat,
+        players: this.players.map(({ seat, name, stack }) => ({ seat, name, stack })),
+        hand: this.hand ? this.hand.snapshot() : null,
+        savedAt: Date.now(),
+      },
+    };
+    try {
+      localStorage.setItem(SAVE_KEY, JSON.stringify(data));
+    } catch {
+      /* 存储不可用时静默降级为不存档 */
+    }
+  }
+
+  // ---------- 联机退出后恢复单机存档 ----------
+
+  restoreSolo() {
+    const data = loadSave();
+    this.profile = { name: '玩家', ...(data?.profile || {}) };
+    syncCardSkin(this.profile);
+    this.settings = { ...DEFAULTS, ...(data?.settings || {}) };
+    this.handNo = data?.game?.handNo ?? 0;
+    this.dealerSeat = data?.game?.dealerSeat ?? 0;
+    this.players = data?.game?.players?.map((p) => ({ ...p })) || this.freshPlayers();
+    this.hand = data?.game?.hand ? Hand.restore(data.game.hand) : null;
+    this.mySeat = 0;
+    this.mode = 'solo';
+    this.online = null;
+    this.raising = false;
+    this._shownHole = new Set();
+    this._shownBoard = 0;
+    clearTimeout(this.botTimer);
+    $('raisePanel').hidden = true;
+  }
+
+  // ---------- 开局 / 续局 ----------
+
+  newGame() {
+    this.handNo = 0;
+    this.dealerSeat = 0;
+    this.hand = null;
+    this.players = this.freshPlayers();
+    this.save();
+    this.startHand();
+  }
+
+  pause() {
+    clearTimeout(this.botTimer);
+    this.raising = false;
+    $('raisePanel').hidden = true;
+  }
+
+  resume() {
+    if (!this.hand) {
+      this.startHand();
+      return;
+    }
+    this.syncStacks();
+    this.render();
+    if (this.hand.complete) this.showResult();
+    else this.scheduleBotIfNeeded();
+  }
+
+  startHand() {
+    if (this.mode === 'online') return;
+    const me = this.players.find((p) => p.seat === 0);
+    if (me && me.stack <= 0) me.stack = this.settings.startStack; // 单机：输光自动重新买入
+
+    const alive = this.players.filter((p) => p.stack > 0);
+    if (alive.length < 2) {
+      for (const p of this.players) p.stack = this.settings.startStack;
+    }
+
+    this.handNo++;
+    this._shownHole = new Set();
+    this._shownBoard = 0;
+    this.raising = false;
+    clearTimeout(this.botTimer);
+
+    this.hand = new Hand({
+      players: this.players.map((p) => ({ seat: p.seat, name: p.name, stack: p.stack })),
+      dealerSeat: this.dealerSeat,
+      smallBlind: this.settings.smallBlind,
+      bigBlind: this.settings.bigBlind,
+      ante: this.settings.ante,
+      deck: shuffle(makeDeck()),
+    });
+
+    $('overlay').hidden = true;
+    this.save();
+    this.render();
+    this.scheduleBotIfNeeded();
+  }
+
+  syncStacks() {
+    if (!this.hand) return;
+    for (const p of this.hand.players) {
+      const mine = this.players.find((x) => x.seat === p.seat);
+      if (mine) mine.stack = p.stack;
+    }
+  }
+
+  nextHand() {
+    if (this.online) {
+      this.online.nextHand();
+      return;
+    }
+    this.syncStacks();
+    const alive = this.players.filter((p) => p.stack > 0);
+    if (alive.length >= 2) {
+      for (let i = 1; i <= SEATS.length; i++) {
+        const s = (this.dealerSeat + i) % SEATS.length;
+        if (this.players.find((p) => p.seat === s).stack > 0) {
+          this.dealerSeat = s;
+          break;
+        }
+      }
+    } else {
+      this.dealerSeat = 0;
+    }
+    this.startHand();
+  }
+
+  scheduleBotIfNeeded() {
+    clearTimeout(this.botTimer);
+    if (this.mode === 'online') return;
+    const h = this.hand;
+    if (!h || h.complete) return;
+    const actor = h.actor;
+    if (actor == null || actor === 0) return;
+
+    this.botTimer = setTimeout(() => {
+      if (this.hand !== h || h.complete || h.actor !== actor) return;
+      let action;
+      try {
+        action = botDecide(h, actor);
+        h.act(actor, action);
+      } catch (err) {
+        console.warn('bot action failed', err, action);
+        try { h.act(actor, { type: 'fold' }); } catch { /* ignore */ }
+      }
+      this.afterChange();
+    }, 700 + Math.random() * 500);
+  }
+
+  afterChange() {
+    this.render();
+    if (this.hand.complete) {
+      this.syncStacks();
+      this.save();
+      this.showResult();
+      return;
+    }
+    this.save();
+    this.scheduleBotIfNeeded();
+  }
+
+  // ---------- 玩家操作 ----------
+
+  humanAction(action) {
+    const h = this.hand;
+    if (this.online) {
+      if (h && !h.complete && h.actor === this.mySeat) this.online.act(action);
+      this.raising = false;
+      $('raisePanel').hidden = true;
+      return;
+    }
+    if (!h || h.complete || h.actor !== 0) return;
+    try {
+      h.act(0, action);
+    } catch (err) {
+      this.toast(String(err.message || err));
+      return;
+    }
+    this.raising = false;
+    $('raisePanel').hidden = true;
+    this.afterChange();
+  }
+
+  onAction(act) {
+    if (act === 'raise') return this.openRaisePanel();
+    if (act === 'fold') return this.humanAction({ type: 'fold' });
+    if (act === 'check') return this.humanAction({ type: 'check' });
+    if (act === 'call') return this.humanAction({ type: 'call' });
+    if (act === 'allin') return this.humanAction({ type: 'allin' });
+  }
+
+  openRaisePanel() {
+    const h = this.hand;
+    if (!h || h.actor !== this.mySeat) return;
+    const info = h.legalActions(this.mySeat).find((a) => a.type === 'raise');
+    if (!info) return;
+    this.raiseInfo = info;
+    this.raiseAmount = info.min;
+    this.raising = true;
+
+    const range = $('raiseRange');
+    range.min = String(info.min);
+    range.max = String(info.max);
+    range.step = '1';
+    range.value = String(info.min);
+
+    $('raisePanel').hidden = false;
+    this.updateRaiseUI();
+  }
+
+  updateRaiseUI() {
+    $('raiseValue').textContent = fmt(this.raiseAmount);
+    $('raiseRange').value = String(this.raiseAmount);
+  }
+
+  setRaise(amount) {
+    if (!this.raiseInfo) return;
+    const { min, max } = this.raiseInfo;
+    this.raiseAmount = Math.min(max, Math.max(min, Math.round(amount)));
+    this.updateRaiseUI();
+  }
+
+  // ---------- 渲染 ----------
+
+  render() {
+    const h = this.hand;
+    if (!h) return;
+
+    $('handNo').textContent = `第 ${this.handNo} 手`;
+    $('blindInfo').textContent = h.ante > 0
+      ? `盲注 ${h.smallBlind} / ${h.bigBlind} · 底注 ${h.ante}`
+      : `盲注 ${h.smallBlind} / ${h.bigBlind}`;
+    const tag = $('roomTag');
+    if (tag) {
+      tag.hidden = !this.online;
+      tag.textContent = this.online ? `房间 ${this.online.roomId}` : '';
+    }
+
+    this.renderSeats(h);
+    this.renderBets(h);
+    this.renderCenter(h);
+    this.renderBanner(h);
+    this.renderActions(h);
+
+    if (!this.raising || h.actor !== this.mySeat || h.complete) $('raisePanel').hidden = true;
+  }
+
+  visualOrder() {
+    return SEATS.map((v) => (v + (this.online ? this.mySeat : 0)) % SEATS.length);
+  }
+
+  renderSeats(h) {
+    const order = this.visualOrder();
+    $('seats').innerHTML = order.map((seat, v) => this.renderSeat(h, seat, v)).join('');
+  }
+
+  renderSeat(h, seat, visual = seat) {
+    const p = h.bySeat.get(seat);
+    if (!p) return '';
+    const isMe = seat === this.mySeat;
+    const active = h.actor === seat && !h.complete;
+    const out = !h.order.includes(seat);
+    const cls = ['seat', isMe ? 'me' : '', active ? 'active' : '',
+      p.folded && !out ? 'folded' : '', out ? 'out' : ''].filter(Boolean).join(' ');
+
+    let badge = '';
+    if (p.allIn) badge = '<span class="badge allin">ALL IN</span>';
+    else if (out) badge = '';
+    else if (h.dealerSeat === seat) badge = '<span class="badge">D</span>';
+    else if (h.sbSeat === seat) badge = '<span class="badge blind">SB</span>';
+    else if (h.bbSeat === seat) badge = '<span class="badge blind">BB</span>';
+
+    const reveal = h.complete && !p.folded && (!this.online || this.online.cardsRevealed(seat));
+    const cards = p.hole.length
+      ? p.hole.map((c, i) => {
+        const key = `${seat}:${i}`;
+        const anim = this._shownHole.has(key) ? '' : 'deal';
+        this._shownHole.add(key);
+        return cardHTML(isMe || reveal ? c : null, `sm ${anim}`);
+      }).join('')
+      : `${cardHTML(null, 'sm ghost')}${cardHTML(null, 'sm ghost')}`;
+
+    if (isMe) {
+      const mine = p.hole.length
+        ? p.hole.map((c, i) => {
+          const key = `me:${i}`;
+          const anim = this._shownHole.has(key) ? '' : 'deal';
+          this._shownHole.add(key);
+          return cardHTML(c, anim);
+        }).join('')
+        : `${cardHTML(null)}${cardHTML(null)}`;
+      let meBadge = '';
+      if (!out) {
+        if (h.dealerSeat === seat) meBadge = '<em class="me-badge">D</em>';
+        else if (h.sbSeat === seat) meBadge = '<em class="me-badge blind">SB</em>';
+        else if (h.bbSeat === seat) meBadge = '<em class="me-badge blind">BB</em>';
+      }
+      return `<div class="${cls}" data-seat="${visual}">
+        <div class="box">
+          <div class="me-cards">${mine}</div>
+          <div class="me-meta">
+            <div class="me-name"><span>${esc(p.name)}</span>${meBadge}</div>
+            <div class="me-stack">${fmt(p.stack)}</div>
+          </div>
+          ${p.allIn ? '<span class="badge allin">ALL IN</span>' : ''}
+        </div>
+      </div>`;
+    }
+
+    return `<div class="${cls}" data-seat="${visual}">
+      ${badge}
+      <div class="box">
+        <div class="seat-top">
+          <span class="avatar">${esc(p.name.slice(0, 1))}</span>
+          <span class="seat-name">${esc(p.name)}</span>
+          <span class="seat-stack">${fmt(p.stack)}</span>
+        </div>
+        <div class="seat-cards">${cards}</div>
+      </div>
+    </div>`;
+  }
+
+  renderBets(h) {
+    $('bets').innerHTML = this.visualOrder().map((seat, v) => {
+      const p = h.bySeat.get(seat);
+      if (!p || p.bet <= 0) return '';
+      return `<div class="bet" data-seat="${v}">
+        ${chipStackHTML(p.bet)}
+        <span class="bet-num">${fmt(p.bet)}</span>
+      </div>`;
+    }).join('');
+  }
+
+  renderCenter(h) {
+    $('pot').innerHTML = `<span class="pot-label">底池</span><span class="pot-value">${fmt(h.pot)}</span>`;
+
+    const boardCards = h.board.map((c, i) => cardHTML(c, i >= this._shownBoard ? 'deal' : '')).join('');
+    const slots = h.board.length < 5 ? '<div class="card slot"></div>'.repeat(5 - h.board.length) : '';
+    $('board').innerHTML = boardCards + slots;
+    this._shownBoard = h.board.length;
+
+    $('street').textContent = h.complete ? '本手结束' : (STREET_LABEL[h.street] || '');
+  }
+
+  renderBanner(h) {
+    const el = $('turnBanner');
+    if (h.complete || h.actor == null) {
+      el.hidden = true;
+      return;
+    }
+    const mine = h.actor === this.mySeat;
+    const p = h.bySeat.get(h.actor);
+    el.hidden = false;
+    el.className = `turn-banner${mine ? ' mine' : ''}`;
+    const clock = this.online ? '<span class="turn-clock" id="turnClock"></span>' : '';
+    el.innerHTML = `<span class="dot"></span>${mine ? '轮到你 · 该你了' : `轮到 ${esc(p ? p.name : '')} 行动`}${clock}`;
+    if (this.online) this.online.tickClock();
+  }
+
+  renderActions(h) {
+    const el = $('actions');
+    el.innerHTML = '';
+
+    if (h.complete) return;
+
+    if (this.online && !h.order.includes(this.mySeat)) {
+      el.innerHTML = '<div class="waiting"><span class="dot"></span>你在观战 · 下一手才能上桌</div>';
+      return;
+    }
+
+    if (this.online && this.online.pending) {
+      el.innerHTML = `<div class="waiting"><span class="dot"></span>${this.online.stalled ? '网络等待中…' : '结算中…'}</div>`;
+      return;
+    }
+
+    if (h.actor !== this.mySeat) {
+      const p = h.bySeat.get(h.actor);
+      el.innerHTML = `<div class="waiting"><span class="dot"></span>${esc(p ? p.name : '')} 正在行动</div>`;
+      return;
+    }
+
+    const legal = h.legalActions(this.mySeat);
+    const call = legal.find((a) => a.type === 'call');
+    const raise = legal.find((a) => a.type === 'raise');
+
+    el.innerHTML = `
+      <button class="fold" data-act="fold">弃牌</button>
+      ${call
+        ? `<button class="call" data-act="call">跟注 ${fmt(call.amount)}</button>`
+        : `<button class="call" data-act="check">过牌</button>`}
+      ${raise
+        ? `<button class="raise" data-act="raise">加注</button>`
+        : `<button disabled>—</button>`}
+      <button class="allin" data-act="allin">全下</button>
+    `;
+
+    el.querySelectorAll('button[data-act]').forEach((b) => {
+      b.addEventListener('click', () => this.onAction(b.dataset.act));
+    });
+  }
+
+  // ---------- 结算 ----------
+
+  showResult() {
+    const h = this.hand;
+    const res = h?.result;
+    if (!res) return;
+    if (res.type === 'abort') return this.showAbortResult(h, res);
+
+    const evaluated = res.showdown?.evaluated || {};
+    const winners = new Set(res.winners);
+    const total = Object.values(res.awards).reduce((a, b) => a + b, 0);
+    const known = (seat) => !this.online
+      || seat === this.mySeat
+      || this.online.cardsRevealed(seat);
+
+    const rows = h.players
+      .filter((p) => p.hole.length > 0 && !p.folded)
+      .map((p) => ({ p, ev: evaluated[p.seat] || null, win: res.awards[p.seat] || 0 }))
+      .sort((a, b) => b.win - a.win || ((b.ev?.score || 0) - (a.ev?.score || 0)));
+
+    const names = [...winners]
+      .map((s) => h.players.find((p) => p.seat === s)?.name || '')
+      .filter(Boolean)
+      .join('、');
+
+    const heading = res.type === 'fold'
+      ? `${names} 赢下 ${fmt(total)}`
+      : `${names} 赢得 ${fmt(total)}`;
+
+    const boardHTML = h.board.length
+      ? `<div class="result-board">${h.board.map((c) => cardHTML(c, 'sm')).join('')}</div>`
+      : '';
+
+    const rowsHTML = rows.map(({ p, ev, win }) => `
+      <div class="result-row ${win > 0 ? 'win' : ''}">
+        <div class="result-cards">${p.hole.map((c) => cardHTML(known(p.seat) ? c : null, 'sm')).join('')}</div>
+        <div>
+          <div class="rname">${esc(p.name)}</div>
+          <div class="rhand">${ev ? describeHand(ev) : ''}</div>
+        </div>
+        <div class="rwin">${win > 0 ? `+${fmt(win)}` : ''}</div>
+      </div>
+    `).join('');
+
+    let foot;
+    if (this.online) {
+      foot = this.online.isAdmin
+        ? `<button class="primary-btn" id="nextHandBtn"${this.online.canNextHand ? '' : ' disabled'}>${this.online.canNextHand ? '下一手' : '等待玩家'}</button>`
+        : '<div class="wait-next">等待房主开始下一手…</div>';
+    } else {
+      foot = '<button class="primary-btn" id="nextHandBtn">下一手</button>';
+    }
+
+    const audit = this.online
+      ? `<div class="audit-line${this.online.auditOk === false ? ' bad' : this.online.auditOk ? ' ok' : ''}" id="auditLine">${esc(this.online.auditText || '正在公开种子，校验本手洗牌…')}</div>`
+      : '';
+
+    const o = $('overlay');
+    o.hidden = false;
+    o.innerHTML = `
+      <div class="sheet result-sheet">
+        <div class="sheet-head">
+          <h2>${esc(heading)}</h2>
+          <span class="sub">${res.type === 'showdown' ? '摊牌' : '本手结束'}</span>
+        </div>
+        <div class="sheet-body">
+          ${boardHTML}
+          <div class="result-rows">${rowsHTML}</div>
+          ${audit}
+        </div>
+        <div class="sheet-foot">${foot}</div>
+      </div>
+    `;
+
+    const nextBtn = $('nextHandBtn');
+    if (nextBtn && !nextBtn.disabled) {
+      nextBtn.addEventListener('click', () => this.nextHand());
+    }
+  }
+
+  showAbortResult(h) {
+    const o = $('overlay');
+    o.hidden = false;
+    const offline = new Set(
+      this.online ? this.online.seats.filter((s) => s.clientId && !s.online).map((s) => s.seat) : [],
+    );
+    const rows = h.players
+      .filter((p) => p.stack > 0 || p.hole.length > 0)
+      .map((p) => `<div class="result-row">
+        <div class="rname">${esc(p.name)}${offline.has(p.seat) ? '<em class="off-tag">离线</em>' : ''}</div>
+        <div class="rwin">${fmt(p.stack)}</div>
+      </div>`).join('');
+
+    let foot;
+    if (this.online) {
+      foot = this.online.isAdmin
+        ? `<button class="primary-btn" id="nextHandBtn"${this.online.canNextHand ? '' : ' disabled'}>${this.online.canNextHand ? '开下一手' : '等待玩家'}</button>`
+        : '<div class="wait-next">等待房主重新开局…</div>';
+    } else {
+      foot = '<button class="primary-btn" id="nextHandBtn">下一手</button>';
+    }
+
+    o.innerHTML = `
+      <div class="sheet result-sheet">
+        <div class="sheet-head">
+          <h2>本手作废</h2>
+          <span class="sub">有人掉线 · 筹码已退回</span>
+        </div>
+        <div class="sheet-body">
+          <p class="abort-note">本手的盲注、底注和跟注已原样退回。等大家连回来再开下一手。</p>
+          <div class="result-rows abort-rows">${rows}</div>
+        </div>
+        <div class="sheet-foot">${foot}</div>
+      </div>
+    `;
+
+    const nextBtn = $('nextHandBtn');
+    if (nextBtn && !nextBtn.disabled) {
+      nextBtn.addEventListener('click', () => this.nextHand());
+    }
+  }
+
+  toast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.hidden = false;
+    clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => { el.hidden = true; }, 1800);
+  }
+}
+
+// ---------------- 大厅 / 房间 / 商店 ----------------
+
+const ICON = {
+  gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3.1"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.36a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.64 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.64 9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.64h.09A1.7 1.7 0 0 0 10.12 3.08V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.36 9v.09a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.03z"/></svg>',
+  shop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6.2 8h11.6l1.1 12.2H5.1L6.2 8Z"/><path d="M9 8V6.2a3 3 0 0 1 6 0V8"/></svg>',
+};
+
+function showLobby(game) {
+  $('overlay').hidden = true;
+  $('roomTag').hidden = true;
+
+  const h = game.hand;
+  const pot = h ? h.players.reduce((sum, p) => sum + p.totalContributed, 0) : 0;
+  const name = game.profile.name || '玩家';
+  const sub = h
+    ? (h.complete ? `第 ${game.handNo} 手 · 已结算` : `第 ${game.handNo} 手 · ${STREET_LABEL[h.street]} · 底池 ${fmt(pot)}`)
+    : '';
+
+  const lobby = $('lobby');
+  lobby.hidden = false;
+  lobby.innerHTML = `
+    <div class="lobby-inner">
+      <div class="lobby-left">
+        <div class="card-fan">
+          ${cardHTML(23, 'fan f1')}
+          ${cardHTML(51, 'fan f2')}
+          ${cardHTML(37, 'fan f3')}
+        </div>
+        <h1>德扑</h1>
+        <div class="brand-sub">五 人 桌</div>
+        <div class="brand-line">和 室 友 开 一 桌</div>
+      </div>
+      <div class="lobby-right">
+        <button class="lobby-profile" id="lobbyProfile">
+          <span class="avatar lg">${esc(name.slice(0, 1))}</span>
+          <span class="lp-text"><strong>${esc(name)}</strong><small>点击修改昵称</small></span>
+          <span class="lp-arrow">›</span>
+        </button>
+        ${h ? `<button class="lobby-btn primary" id="lobbyContinue">
+          <span>继续上局</span><small>${esc(sub)}</small>
+        </button>` : ''}
+        <div class="lobby-btn-row">
+          <button class="lobby-btn primary" id="lobbyRoom">
+            <span>开房间</span><small>联机 · 邀请室友</small>
+          </button>
+          <button class="lobby-btn" id="lobbyJoin">
+            <span>加入房间</span><small>输入房间码</small>
+          </button>
+        </div>
+        <div class="lobby-tiles">
+          <button class="lobby-tile" id="lobbySettings">${ICON.gear}<span>设置</span></button>
+          <button class="lobby-tile" id="lobbyShop">${ICON.shop}<span>商店</span></button>
+        </div>
+        <button class="lobby-link" id="lobbySolo">单机练习 · 和 AI 打</button>
+        <div class="lobby-note">最多 5 人 · 房间码就是邀请 · 同一 WiFi 更稳</div>
+      </div>
+    </div>
+  `;
+
+  $('lobbyProfile').addEventListener('click', () => showSettings(game, { from: 'lobby' }));
+  $('lobbyRoom').addEventListener('click', () => showCreateRoom(game));
+  $('lobbyJoin').addEventListener('click', () => showJoinRoom(game, ''));
+  $('lobbySolo').addEventListener('click', () => showRoomSetup(game));
+  $('lobbySettings').addEventListener('click', () => showSettings(game, { from: 'lobby' }));
+  $('lobbyShop').addEventListener('click', () => showShop(game));
+  if (h) $('lobbyContinue').addEventListener('click', () => enterTable(game));
+}
+
+function enterTable(game) {
+  $('lobby').hidden = true;
+  $('overlay').hidden = true;
+  requestLandscape();
+  game.resume();
+}
+
+// ---------------- 联机：创建 / 加入 / 等待室 ----------------
+
+function clientIdFor(roomId) {
+  const key = `texas-holdem:client:${roomId}`;
+  try {
+    let id = localStorage.getItem(key);
+    if (!id) {
+      id = randomToken(10);
+      localStorage.setItem(key, id);
+    }
+    return id;
+  } catch {
+    return randomToken(10);
+  }
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function startOnline({ roomId, name, isCreator, settings }) {
+  if (online) return;
+  game.mode = 'online';
+  game.pause();
+  clearTimeout(game.botTimer);
+  $('raisePanel').hidden = true;
+  const clientId = clientIdFor(roomId);
+  online = new OnlineSession({
+    game,
+    roomId,
+    clientId,
+    name,
+    isCreator,
+    settings,
+    onChange: () => syncOnlineUI(),
+    toast: (msg) => game.toast(msg),
+    onAudit: (text, ok) => {
+      if (!online) return;
+      online.auditText = text;
+      online.auditOk = ok;
+      const el = $('auditLine');
+      if (el) {
+        el.textContent = text;
+        el.classList.toggle('bad', ok === false);
+        el.classList.toggle('ok', ok === true);
+      }
+    },
+    onClosed: (reason) => {
+      if (reason) game.toast(reason);
+    },
+  });
+  syncOnlineUI();
+}
+
+function syncOnlineUI() {
+  if (!online) return;
+  const phase = online.phase;
+  if (phase === 'closed') return;
+
+  if (phase === 'connecting' || phase === 'waiting') {
+    showWaitingRoom(online);
+    return;
+  }
+
+  $('lobby').hidden = true;
+  requestLandscape();
+
+  if (phase === 'dealing' && !online.hand) {
+    showDealingSheet();
+    return;
+  }
+
+  if (phase === 'intermission') {
+    if (online.hand && online.hand.complete) {
+      // 有人掉线/重连后，结算面板上的「离线」标记和开下一手按钮要跟着更新
+      const sig = online.seats.filter((s) => s.clientId)
+        .map((s) => `${s.seat}:${s.online ? 1 : 0}:${s.name}`).join('|');
+      const changed = online.resultSig != null && online.resultSig !== sig;
+      online.resultSig = sig;
+      if (changed || $('overlay').hidden) game.showResult();
+      return;
+    }
+    showIntermissionSheet(online);
+    return;
+  }
+
+  $('overlay').hidden = true;
+  game.render();
+}
+
+function showWaitingRoom(sess) {
+  const lobby = $('lobby');
+  lobby.hidden = false;
+  $('overlay').hidden = true;
+
+  const link = inviteLink(sess.roomId);
+  const seatHTML = sess.seats.map((s) => {
+    const mine = s.seat === sess.mySeat;
+    const isAdminSeat = s.seat === sess.adminSeat;
+    if (!s.clientId) {
+      return `<div class="wseat empty"><span class="avatar">＋</span><span class="wname">空位</span></div>`;
+    }
+    return `<div class="wseat${s.online ? '' : ' off'}${mine ? ' mine' : ''}">
+      <span class="avatar">${esc((s.name || '?').slice(0, 1))}</span>
+      <span class="wname">${esc(s.name || '')}</span>
+      <span class="wtags">${mine ? '<em class="you">你</em>' : ''}${isAdminSeat ? '<em>房主</em>' : ''}${s.online ? '' : '<em class="off">离线</em>'}</span>
+    </div>`;
+  }).join('');
+
+  const canStart = sess.isAdmin && sess.phase === 'waiting' && sess.onlineCount >= 2;
+  const status = sess.phase === 'connecting'
+    ? (sess.mySeat == null ? '正在连接房主…' : '正在进入房间…')
+    : `${sess.onlineCount} / 5 在线${sess.isAdmin ? ' · 你是房主' : ''}`;
+
+  lobby.innerHTML = `
+    <div class="room-wait">
+      <div class="waiting-left">
+        <div class="waiting-kicker">联机 · 五人桌</div>
+        <div class="waiting-code">${esc(sess.roomId)}</div>
+        <div class="waiting-share">
+          <input id="inviteUrl" readonly value="${esc(link)}" aria-label="邀请链接">
+          <button class="ghost-btn" id="copyInvite">复制</button>
+        </div>
+        <div class="waiting-hint">把邀请链接发给室友，点开就能进。最多 5 人，同一 WiFi 更稳。</div>
+      </div>
+      <div class="waiting-right">
+        <div class="waiting-seats">${seatHTML}</div>
+        <div class="waiting-actions">
+          <button class="ghost-btn" id="leaveRoom">退出</button>
+          ${sess.phase === 'waiting' && sess.isAdmin
+            ? `<button class="primary-btn" id="startRoom"${canStart ? '' : ' disabled'}>${canStart ? '开始游戏' : '至少 2 人'}</button>`
+            : `<div class="waiting-wait">${sess.mySeat == null ? '等待房主安排座位…' : '等待房主开始…'}</div>`}
+        </div>
+        <div class="waiting-status"><span class="dot"></span>${esc(status)}</div>
+      </div>
+    </div>
+  `;
+
+  $('copyInvite').addEventListener('click', async () => {
+    const ok = await copyText(link);
+    if (ok) {
+      game.toast('邀请链接已复制');
+    } else {
+      const input = $('inviteUrl');
+      input.focus();
+      input.select();
+      game.toast('长按链接复制发给室友');
+    }
+  });
+
+  if ($('startRoom')) {
+    $('startRoom').addEventListener('click', () => sess.startGame());
+  }
+
+  let armed = false;
+  $('leaveRoom').addEventListener('click', () => {
+    if (!armed) {
+      armed = true;
+      $('leaveRoom').textContent = '再点一次退出';
+      return;
+    }
+    exitOnline();
+  });
+}
+
+function showDealingSheet() {
+  const o = $('overlay');
+  o.hidden = false;
+  o.innerHTML = `
+    <div class="sheet dealing-sheet">
+      <div class="deal-spin"></div>
+      <h2>正在多人洗牌</h2>
+      <p>每人贡献一道随机置换，牌面由所有人共同决定<br>连你也不知道别人的底牌</p>
+    </div>
+  `;
+}
+
+function showIntermissionSheet(sess) {
+  const o = $('overlay');
+  o.hidden = false;
+  const can = sess.canNextHand;
+  o.innerHTML = `
+    <div class="sheet">
+      <div class="sheet-head">
+        <h2>本手作废</h2>
+        <span class="sub">有人掉线 · 已退回投入</span>
+      </div>
+      <div class="sheet-body">
+        <p class="abort-note">本手的盲注、底注和跟注已原样退回。等所有人连回来，或者直接少人开下一手。</p>
+        <div class="waiting-mini">${sess.seats.filter((s) => s.clientId).map((s) => `
+          <span class="mini-seat ${s.online ? '' : 'off'}">${esc(s.name)}${s.online ? '' : ' · 离线'}</span>
+        `).join('')}</div>
+      </div>
+      <div class="sheet-foot">
+        ${sess.isAdmin
+          ? `<button class="primary-btn" id="interNext"${can ? '' : ' disabled'}>${can ? '开下一手' : '等待玩家'}</button>`
+          : '<div class="wait-next">等待房主重新开局…</div>'}
+      </div>
+    </div>
+  `;
+  if ($('interNext') && !$('interNext').disabled) {
+    $('interNext').addEventListener('click', () => sess.nextHand());
+  }
+}
+
+function exitOnline() {
+  const sess = online;
+  online = null;
+  if (sess) {
+    try { sess.close(); } catch { /* ignore */ }
+  }
+  try { history.replaceState(null, '', location.pathname + location.search); } catch { /* ignore */ }
+  game.restoreSolo();
+  showLobby(game);
+}
+
+function showOnlineMenu(sess) {
+  const o = $('overlay');
+  o.hidden = false;
+  const rows = sess.seats.filter((s) => s.clientId).map((s) => {
+    const tags = [];
+    if (s.seat === sess.adminSeat) tags.push('房主');
+    if (s.seat === sess.mySeat) tags.push('你');
+    if (!s.online) tags.push('离线');
+    return `<div class="menu-line">
+      <span class="mini-name">${esc(s.name || '')}</span>
+      <span class="mini-tags">${tags.join(' · ')}</span>
+      <span class="mini-stack">${fmt(sess.stacks[s.seat] ?? 0)}</span>
+    </div>`;
+  }).join('');
+
+  const active = sess.hand && !sess.hand.complete;
+
+  o.innerHTML = `
+    <div class="sheet">
+      <div class="sheet-head">
+        <h2>房间 ${esc(sess.roomId)}</h2>
+        <span class="sub">${sess.onlineCount} 人在线 · 第 ${sess.handNo} 手</span>
+      </div>
+      <div class="sheet-body">
+        <div class="menu-lines">${rows}</div>
+        <div class="hint">联机进度不会存进单机存档；退出后回到大厅，可以继续原来的单机牌局。</div>
+      </div>
+      <div class="sheet-foot">
+        <div class="form-actions">
+          <button class="ghost-btn" id="omBack">返回牌桌</button>
+          ${active && sess.isAdmin ? '<button class="ghost-btn" id="omAbort">本手作废</button>' : ''}
+          ${!active && sess.canNextHand ? '<button class="primary-btn" id="omNext">开下一手</button>' : ''}
+          <button class="danger-btn" id="omLeave">退出房间</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  $('omBack').addEventListener('click', () => {
+    o.hidden = true;
+    if (sess.phase === 'intermission' && sess.hand && sess.hand.complete) game.showResult();
+    else game.render();
+  });
+
+  if ($('omNext')) {
+    $('omNext').addEventListener('click', () => {
+      o.hidden = true;
+      sess.nextHand();
+    });
+  }
+
+  if ($('omAbort')) {
+    $('omAbort').addEventListener('click', () => {
+      o.hidden = true;
+      sess.abort('manual');
+    });
+  }
+
+  let armed = false;
+  const leaveBtn = $('omLeave');
+  leaveBtn.addEventListener('click', () => {
+    if (!armed) {
+      armed = true;
+      leaveBtn.textContent = '再点一次退出（本手作废）';
+      return;
+    }
+    exitOnline();
+  });
+}
+
+function showCreateRoom(game) {
+  const o = $('overlay');
+  o.hidden = false;
+  const s = game.settings;
+
+  o.innerHTML = `
+    <div class="sheet">
+      <div class="sheet-head">
+        <h2>开房间</h2>
+        <span class="sub">联机 · 最多 5 人</span>
+      </div>
+      <div class="sheet-body">
+        <div class="field-row">
+          <div class="field">
+            <label>你的昵称</label>
+            <input id="crName" maxlength="6" autocomplete="off" placeholder="中文，最多 6 个字" value="${esc(game.profile.name)}">
+            <div class="hint" id="crNameHint">只能使用中文，最多 6 个字</div>
+          </div>
+          <div class="field">
+            <label>每人初始筹码</label>
+            <input id="crStack" type="number" inputmode="numeric" min="100" step="100" value="${s.startStack}">
+            <div class="hint">输光的人下一手先观战</div>
+          </div>
+        </div>
+        <div class="field-row three">
+          <div class="field">
+            <label>小盲</label>
+            <input id="crSb" type="number" inputmode="numeric" min="1" step="1" value="${s.smallBlind}">
+          </div>
+          <div class="field">
+            <label>大盲</label>
+            <input id="crBb" type="number" inputmode="numeric" min="1" step="1" value="${s.bigBlind}">
+          </div>
+          <div class="field">
+            <label>底注</label>
+            <input id="crAnte" type="number" inputmode="numeric" min="0" step="1" value="${s.ante}">
+          </div>
+        </div>
+        <div class="blind-presets">
+          <button type="button" data-sb="5" data-bb="10" data-ante="0">休闲 5/10</button>
+          <button type="button" data-sb="10" data-bb="20" data-ante="0">标准 10/20</button>
+          <button type="button" data-sb="25" data-bb="50" data-ante="0">快速 25/50</button>
+          <button type="button" data-sb="10" data-bb="20" data-ante="5">底注局 10/20+5</button>
+        </div>
+        <div class="hint" id="crHint">创建后会生成房间码，把邀请链接发给室友即可进入。</div>
+      </div>
+      <div class="sheet-foot">
+        <div class="form-actions">
+          <button class="ghost-btn" id="crSolo">单机练习</button>
+          <button class="ghost-btn" id="crCancel">取消</button>
+          <button class="primary-btn" id="crCreate">创建房间</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const nameEl = $('crName');
+  const stackEl = $('crStack');
+  const sbEl = $('crSb');
+  const bbEl = $('crBb');
+  const anteEl = $('crAnte');
+  const nameHint = $('crNameHint');
+  const hint = $('crHint');
+  const createBtn = $('crCreate');
+
+  const read = () => ({
+    name: nameEl.value.trim(),
+    stack: parseInt(stackEl.value, 10),
+    sb: parseInt(sbEl.value, 10),
+    bb: parseInt(bbEl.value, 10),
+    ante: parseInt(anteEl.value, 10),
+  });
+
+  const check = () => {
+    const { name, stack, sb, bb, ante } = read();
+    const nameOk = NAME_RE.test(name);
+    nameHint.classList.toggle('bad', !nameOk);
+    nameHint.textContent = nameOk ? '只能使用中文，最多 6 个字' : '昵称必须是 1–6 个汉字';
+
+    let msg = '创建后会生成房间码，把邀请链接发给室友即可进入。';
+    let bad = false;
+    if (!Number.isFinite(sb) || sb < 1) { msg = '小盲至少是 1'; bad = true; }
+    else if (!Number.isFinite(bb) || bb < sb) { msg = '大盲不能小于小盲'; bad = true; }
+    else if (!Number.isFinite(ante) || ante < 0) { msg = '底注不能是负数'; bad = true; }
+    else if (!Number.isFinite(stack) || stack < bb * 2) { msg = `初始筹码至少要够两个大盲（${bb * 2}）`; bad = true; }
+    else if (ante > bb) msg = '底注比大盲还高，会很刺激';
+    hint.classList.toggle('bad', bad);
+    hint.textContent = msg;
+    createBtn.disabled = !(nameOk && !bad);
+    return nameOk && !bad;
+  };
+
+  [nameEl, stackEl, sbEl, bbEl, anteEl].forEach((el) => el.addEventListener('input', check));
+  o.querySelectorAll('.blind-presets button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      sbEl.value = btn.dataset.sb;
+      bbEl.value = btn.dataset.bb;
+      anteEl.value = btn.dataset.ante;
+      check();
+    });
+  });
+
+  $('crCancel').addEventListener('click', () => showLobby(game));
+  $('crSolo').addEventListener('click', () => showRoomSetup(game));
+
+  createBtn.addEventListener('click', () => {
+    if (!check()) return;
+    const { name, stack, sb, bb, ante } = read();
+    const settings = { startStack: stack, smallBlind: sb, bigBlind: bb, ante };
+    game.profile.name = name;
+    Object.assign(game.settings, settings);
+    game.save();
+    const code = makeRoomCode();
+    try { history.replaceState(null, '', `#r=${code}`); } catch { /* ignore */ }
+    $('overlay').hidden = true;
+    startOnline({ roomId: code, name, isCreator: true, settings });
+    game.toast(`房间 ${code} 已创建，把链接发给室友`);
+  });
+
+  check();
+}
+
+function showJoinRoom(game, code = '') {
+  const o = $('overlay');
+  o.hidden = false;
+
+  o.innerHTML = `
+    <div class="sheet">
+      <div class="sheet-head">
+        <h2>加入房间</h2>
+        <span class="sub">输入室友发来的房间码</span>
+      </div>
+      <div class="sheet-body">
+        <div class="field-row">
+          <div class="field">
+            <label>房间码</label>
+            <input id="joinCode" maxlength="5" autocomplete="off" spellcheck="false" placeholder="例如 A7K2Q" value="${esc(code)}">
+            <div class="hint" id="joinHint">5 位字母/数字，不区分大小写</div>
+          </div>
+          <div class="field">
+            <label>你的昵称</label>
+            <input id="joinName" maxlength="6" autocomplete="off" value="${esc(game.profile.name)}">
+            <div class="hint">牌桌上显示的名字</div>
+          </div>
+        </div>
+        <div class="hint" id="joinError"></div>
+      </div>
+      <div class="sheet-foot">
+        <div class="form-actions">
+          <button class="ghost-btn" id="joinCancel">取消</button>
+          <button class="primary-btn" id="joinGo">进入房间</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const codeEl = $('joinCode');
+  const nameEl = $('joinName');
+  const err = $('joinError');
+  const go = $('joinGo');
+
+  const check = () => {
+    const c = codeEl.value.trim().toUpperCase();
+    codeEl.value = c;
+    const codeOk = ROOM_CODE_RE.test(c);
+    const nameOk = NAME_RE.test(nameEl.value.trim());
+    let msg = '';
+    if (!codeOk && c.length > 0) msg = '房间码是 5 位字母/数字';
+    else if (!nameOk && nameEl.value.trim().length > 0) msg = '昵称必须是 1–6 个汉字';
+    err.textContent = msg;
+    err.classList.toggle('bad', !!msg);
+    go.disabled = !(codeOk && nameOk);
+    return codeOk && nameOk;
+  };
+
+  codeEl.addEventListener('input', check);
+  nameEl.addEventListener('input', check);
+
+  const cancel = () => {
+    try { history.replaceState(null, '', location.pathname + location.search); } catch { /* ignore */ }
+    showLobby(game);
+  };
+  $('joinCancel').addEventListener('click', cancel);
+
+  const submit = () => {
+    if (!check()) return;
+    const c = codeEl.value.trim().toUpperCase();
+    const name = nameEl.value.trim();
+    game.profile.name = name;
+    try { history.replaceState(null, '', `#r=${c}`); } catch { /* ignore */ }
+    $('overlay').hidden = true;
+    startOnline({ roomId: c, name, isCreator: false, settings: {} });
+    game.toast(`正在连接房间 ${c}…`);
+  };
+  go.addEventListener('click', submit);
+  codeEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  nameEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+
+  check();
+  (code ? nameEl : codeEl).focus?.();
+}
+
+function showRoomSetup(game) {
+  const o = $('overlay');
+  o.hidden = false;
+  const s = game.settings;
+  const dirty = !!(game.hand && !game.hand.complete);
+
+  o.innerHTML = `
+    <div class="sheet">
+      <div class="sheet-head">
+        <h2>开房间</h2>
+        <span class="sub">5 人桌 · ${dirty ? '将覆盖当前未完成的牌局' : '单机练习'}</span>
+      </div>
+      <div class="sheet-body">
+        <div class="field-row">
+          <div class="field">
+            <label>你的昵称</label>
+            <input id="roomName" maxlength="6" autocomplete="off" placeholder="中文，最多 6 个字" value="${esc(game.profile.name)}">
+            <div class="hint" id="roomNameHint">只能使用中文，最多 6 个字</div>
+          </div>
+          <div class="field">
+            <label>每人初始筹码</label>
+            <input id="roomStack" type="number" inputmode="numeric" min="100" step="100" value="${s.startStack}">
+            <div class="hint">开局时每人带多少筹码</div>
+          </div>
+        </div>
+        <div class="field-row three">
+          <div class="field">
+            <label>小盲</label>
+            <input id="roomSb" type="number" inputmode="numeric" min="1" step="1" value="${s.smallBlind}">
+          </div>
+          <div class="field">
+            <label>大盲</label>
+            <input id="roomBb" type="number" inputmode="numeric" min="1" step="1" value="${s.bigBlind}">
+          </div>
+          <div class="field">
+            <label>底注</label>
+            <input id="roomAnte" type="number" inputmode="numeric" min="0" step="1" value="${s.ante}">
+          </div>
+        </div>
+        <div class="blind-presets">
+          <button type="button" data-sb="5" data-bb="10" data-ante="0">休闲 5/10</button>
+          <button type="button" data-sb="10" data-bb="20" data-ante="0">标准 10/20</button>
+          <button type="button" data-sb="25" data-bb="50" data-ante="0">快速 25/50</button>
+          <button type="button" data-sb="10" data-bb="20" data-ante="5">底注局 10/20+5</button>
+        </div>
+        <div class="hint" id="roomHint">底注每人每手先投，不参与下注轮；填 0 表示不设底注。</div>
+      </div>
+      <div class="sheet-foot">
+        <div class="form-actions">
+          <button class="ghost-btn" id="roomCancel">取消</button>
+          <button class="primary-btn" id="roomStart">开桌</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const nameEl = $('roomName');
+  const stackEl = $('roomStack');
+  const sbEl = $('roomSb');
+  const bbEl = $('roomBb');
+  const anteEl = $('roomAnte');
+  const nameHint = $('roomNameHint');
+  const hint = $('roomHint');
+  const startBtn = $('roomStart');
+
+  const read = () => ({
+    name: nameEl.value.trim(),
+    stack: parseInt(stackEl.value, 10),
+    sb: parseInt(sbEl.value, 10),
+    bb: parseInt(bbEl.value, 10),
+    ante: parseInt(anteEl.value, 10),
+  });
+
+  const check = () => {
+    const { name, stack, sb, bb, ante } = read();
+    const nameOk = NAME_RE.test(name);
+    nameHint.classList.toggle('bad', !nameOk);
+    nameHint.textContent = nameOk ? '只能使用中文，最多 6 个字' : '昵称必须是 1–6 个汉字';
+
+    let msg = '底注每人每手先投，不参与下注轮；填 0 表示不设底注。';
+    let bad = false;
+    if (!Number.isFinite(sb) || sb < 1) { msg = '小盲至少是 1'; bad = true; }
+    else if (!Number.isFinite(bb) || bb < sb) { msg = '大盲不能小于小盲'; bad = true; }
+    else if (!Number.isFinite(ante) || ante < 0) { msg = '底注不能是负数'; bad = true; }
+    else if (!Number.isFinite(stack) || stack < bb * 2) { msg = `初始筹码至少要够两个大盲（${bb * 2}）`; bad = true; }
+    else if (ante > bb) msg = '底注比大盲还高，会很刺激';
+    hint.classList.toggle('bad', bad);
+    hint.textContent = msg;
+
+    const ok = nameOk && !bad;
+    startBtn.disabled = !ok;
+    return ok;
+  };
+
+  [nameEl, stackEl, sbEl, bbEl, anteEl].forEach((el) => el.addEventListener('input', check));
+
+  o.querySelectorAll('.blind-presets button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      sbEl.value = btn.dataset.sb;
+      bbEl.value = btn.dataset.bb;
+      anteEl.value = btn.dataset.ante;
+      check();
+    });
+  });
+
+  $('roomCancel').addEventListener('click', () => showLobby(game));
+
+  let armed = false;
+  startBtn.addEventListener('click', () => {
+    if (!check()) return;
+    if (dirty && !armed) {
+      armed = true;
+      startBtn.textContent = '再点一次：覆盖并开新局';
+      return;
+    }
+    const { name, stack, sb, bb, ante } = read();
+    game.profile.name = name;
+    Object.assign(game.settings, { startStack: stack, smallBlind: sb, bigBlind: bb, ante });
+    $('lobby').hidden = true;
+    $('overlay').hidden = true;
+    requestLandscape();
+    game.newGame();
+    game.toast(`开桌 ${sb}/${bb}${ante > 0 ? ` · 底注 ${ante}` : ''} · 每人 ${fmt(stack)}`);
+  });
+
+  check();
+}
+
+function showShop(game) {
+  const o = $('overlay');
+  o.hidden = false;
+  const current = cardSkin;
+
+  o.innerHTML = `
+    <div class="sheet shop-sheet">
+      <div class="sheet-head">
+        <h2>商店</h2>
+        <span class="sub">外观 · 互动 · 全部免费</span>
+      </div>
+      <div class="sheet-body">
+        <div class="shop-cols">
+        <div class="shop-section">
+          <div class="shop-head"><h3>牌背</h3><span>点一下立即换上</span></div>
+          <div class="shop-grid">
+            ${CARD_SKINS.map((b) => {
+              const on = b.id === current;
+              return `<button class="shop-item${on ? ' selected' : ''}" data-skin="${b.id}"
+                aria-pressed="${on}" aria-label="使用${b.name}牌背">
+                <div class="card back sm ${b.cls}"></div>
+                <div class="sinfo">
+                  <div class="sname">${b.name}</div>
+                  <div class="sstate">${on ? '使用中' : '点击使用'}</div>
+                </div>
+                ${on ? '<span class="check">✓</span>' : ''}
+              </button>`;
+            }).join('')}
+          </div>
+          <div class="skin-note">只改你手机上看到的牌背，联机时不影响别人。</div>
+        </div>
+        <div class="shop-section">
+          <div class="shop-head"><h3>互动</h3><span>联机对局里用</span></div>
+          <div class="shop-lines">
+            <div class="shop-line">
+              <span class="ico">😏</span>
+              <div><strong>互动表情包</strong><small>牌桌上甩表情，假装淡定</small></div>
+              <em>开发中</em>
+            </div>
+            <div class="shop-line">
+              <span class="ico">🎙</span>
+              <div><strong>快捷语音</strong><small>“加注！”“跟到底！”一键喊话</small></div>
+              <em>开发中</em>
+            </div>
+            <div class="shop-line">
+              <span class="ico">🏆</span>
+              <div><strong>牌局战绩</strong><small>胜率、最大底池、连胜记录</small></div>
+              <em>规划中</em>
+            </div>
+          </div>
+        </div>
+        </div>
+      </div>
+      <div class="sheet-foot">
+        <button class="primary-btn" id="shopClose">完成</button>
+      </div>
+    </div>
+  `;
+
+  o.querySelectorAll('[data-skin]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.skin;
+      if (id === cardSkin) return;
+      setCardSkin(game, id);
+      const name = CARD_SKINS.find((s) => s.id === id)?.name || '';
+      game.toast(`已换上「${name}」牌背`);
+      showShop(game);
+    });
+  });
+  $('shopClose').addEventListener('click', () => showLobby(game));
+}
+
+function showSettings(game, opts = {}) {
+  const fromLobby = opts.from === 'lobby';
+  const o = $('overlay');
+  o.hidden = false;
+  const s = game.settings;
+
+  o.innerHTML = `
+    <div class="sheet">
+      <div class="sheet-head">
+        <h2>设置</h2>
+        <span class="sub">改完点「保存」生效</span>
+      </div>
+      <div class="sheet-body">
+        <div class="field-row">
+          <div class="field">
+            <label>你的昵称</label>
+            <input id="setName" maxlength="6" autocomplete="off" value="${esc(game.profile.name)}">
+            <div class="hint" id="setNameHint">只能使用中文，最多 6 个字</div>
+          </div>
+          <div class="field">
+            <label>初始筹码（新开一局时生效）</label>
+            <input id="setStack" type="number" inputmode="numeric" min="100" step="100" value="${s.startStack}">
+            <div class="hint">当前牌局的筹码不受影响</div>
+          </div>
+        </div>
+        <div class="field-row three">
+          <div class="field">
+            <label>小盲</label>
+            <input id="setSb" type="number" inputmode="numeric" min="1" step="1" value="${s.smallBlind}">
+          </div>
+          <div class="field">
+            <label>大盲</label>
+            <input id="setBb" type="number" inputmode="numeric" min="1" step="1" value="${s.bigBlind}">
+          </div>
+          <div class="field">
+            <label>底注</label>
+            <input id="setAnte" type="number" inputmode="numeric" min="0" step="1" value="${s.ante}">
+          </div>
+        </div>
+        <div class="hint" id="setBlindHint">盲注和底注从下一手开始生效；底注填 0 表示不设底注。</div>
+        <div class="danger-zone">
+          <div class="danger-actions">
+            <button class="ghost-btn" id="setRestart">按当前设置重开一局</button>
+            <button class="danger-btn" id="setEnd">结束游戏并删除存档</button>
+          </div>
+        </div>
+      </div>
+      <div class="sheet-foot">
+        <div class="form-actions">
+          ${fromLobby ? '' : '<button class="ghost-btn" id="setLobby">大厅</button>'}
+          <button class="ghost-btn" id="setClose">关闭</button>
+          <button class="primary-btn" id="setSave">保存</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const nameEl = $('setName');
+  const hint = $('setNameHint');
+  const blindHint = $('setBlindHint');
+
+  const validate = () => {
+    const ok = NAME_RE.test(nameEl.value.trim());
+    hint.classList.toggle('bad', !ok);
+    hint.textContent = ok ? '只能使用中文，最多 6 个字' : '昵称必须是 1–6 个汉字';
+    return ok;
+  };
+  nameEl.addEventListener('input', validate);
+
+  const read = () => ({
+    name: nameEl.value.trim(),
+    stack: Math.max(100, Math.round(Number($('setStack').value) || DEFAULTS.startStack)),
+    sb: parseInt($('setSb').value, 10),
+    bb: parseInt($('setBb').value, 10),
+    ante: parseInt($('setAnte').value, 10),
+  });
+
+  const checkBlinds = () => {
+    const { stack, sb, bb, ante } = read();
+    let msg = '盲注和底注从下一手开始生效；底注填 0 表示不设底注。';
+    let bad = false;
+    if (!Number.isFinite(sb) || sb < 1) { msg = '小盲至少是 1'; bad = true; }
+    else if (!Number.isFinite(bb) || bb < sb) { msg = '大盲不能小于小盲'; bad = true; }
+    else if (!Number.isFinite(ante) || ante < 0) { msg = '底注不能是负数'; bad = true; }
+    else if (stack < bb * 2) { msg = `初始筹码至少要够两个大盲（${bb * 2}）`; bad = true; }
+    blindHint.classList.toggle('bad', bad);
+    blindHint.textContent = msg;
+    return !bad;
+  };
+  ['setStack', 'setSb', 'setBb', 'setAnte'].forEach((id) => $(id).addEventListener('input', checkBlinds));
+
+  const apply = () => {
+    if (!validate() || !checkBlinds()) return false;
+    const { name, stack, sb, bb, ante } = read();
+    game.profile.name = name;
+    Object.assign(game.settings, { startStack: stack, smallBlind: sb, bigBlind: bb, ante });
+    for (const p of game.players) if (p.seat === 0) p.name = name;
+    if (game.hand) {
+      const hp = game.hand.bySeat.get(0);
+      if (hp) hp.name = name;
+    }
+    game.save();
+    return true;
+  };
+
+  $('setClose').addEventListener('click', () => {
+    if (fromLobby) { showLobby(game); return; }
+    o.hidden = true;
+    if (game.hand?.complete) game.showResult();
+    else game.render();
+  });
+
+  if (!fromLobby) {
+    $('setLobby').addEventListener('click', () => { game.pause(); showLobby(game); });
+  }
+
+  $('setSave').addEventListener('click', () => {
+    if (!apply()) return;
+    game.render();
+    if (fromLobby) { showLobby(game); return; }
+    o.hidden = true;
+    game.toast('已保存');
+  });
+
+  let armed = false;
+  const endBtn = $('setEnd');
+  endBtn.addEventListener('click', () => {
+    if (!armed) {
+      armed = true;
+      endBtn.textContent = '再点一次确认删除（不可恢复）';
+      endBtn.style.background = 'rgba(224,87,76,.28)';
+      return;
+    }
+    try { localStorage.removeItem(SAVE_KEY); } catch { /* ignore */ }
+    location.reload();
+  });
+
+  let restartArmed = false;
+  const restartBtn = $('setRestart');
+  restartBtn.addEventListener('click', () => {
+    if (!validate() || !checkBlinds()) return;
+    if (!restartArmed) {
+      restartArmed = true;
+      restartBtn.textContent = '再点一次确认重开';
+      restartBtn.style.color = 'var(--gold)';
+      restartBtn.style.borderColor = 'var(--gold-dim)';
+      return;
+    }
+    const { name, stack, sb, bb, ante } = read();
+    game.profile.name = name;
+    Object.assign(game.settings, { startStack: stack, smallBlind: sb, bigBlind: bb, ante });
+    o.hidden = true;
+    $('lobby').hidden = true;
+    game.newGame();
+    game.toast(`新的一局：${sb}/${bb}${ante > 0 ? ` · 底注 ${ante}` : ''}`);
+  });
+
+  checkBlinds();
+}
+
+/** 尝试锁定横屏（只在触屏设备上做，桌面浏览器不抢全屏） */
+async function requestLandscape() {
+  if (!navigator.maxTouchPoints) return;
+  try {
+    if (!document.fullscreenElement) await document.documentElement.requestFullscreen?.();
+    await screen.orientation?.lock?.('landscape');
+  } catch { /* iOS 等不支持锁屏，靠竖屏提示兜底 */ }
+}
+
+// ---------------- 启动 ----------------
+
+const saved = loadSave();
+const game = new Game(saved);
+syncCardSkin(game.profile);
+
+$('menuBtn').addEventListener('click', () => {
+  if (online) showOnlineMenu(online);
+  else showSettings(game, { from: 'table' });
+});
+
+$('raiseRange').addEventListener('input', (e) => game.setRaise(Number(e.target.value)));
+
+$('raisePanel').querySelectorAll('button[data-preset]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const info = game.raiseInfo;
+    const h = game.hand;
+    if (!info || !h) return;
+    const preset = btn.dataset.preset;
+    if (preset === 'min') game.setRaise(info.min);
+    else if (preset === 'half') game.setRaise(h.currentBet + h.pot * 0.5);
+    else if (preset === 'pot') game.setRaise(h.currentBet + h.pot);
+    else game.setRaise(info.max);
+  });
+});
+
+$('raiseCancel').addEventListener('click', () => {
+  game.raising = false;
+  $('raisePanel').hidden = true;
+});
+
+$('raiseConfirm').addEventListener('click', () => {
+  const amount = game.raiseAmount;
+  game.raising = false;
+  $('raisePanel').hidden = true;
+  game.humanAction({ type: 'raise', amount });
+});
+
+const bootCode = (() => {
+  const m = /[#&]r=([A-Z2-9]{5})/i.exec(location.hash || '');
+  return m ? m[1].toUpperCase() : '';
+})();
+
+if (bootCode) {
+  showJoinRoom(game, bootCode);
+} else {
+  showLobby(game);
+}

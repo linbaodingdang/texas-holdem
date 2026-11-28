@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#050d09">
+<title>德扑 · 五人局</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<div id="app">
+  <div class="felt">
+    <div class="felt-inner"></div>
+  </div>
+
+  <div class="center">
+    <div class="pot" id="pot"></div>
+    <div class="board" id="board"></div>
+    <div class="street" id="street"></div>
+  </div>
+
+  <div class="seats" id="seats"></div>
+  <div class="bets" id="bets"></div>
+
+  <div class="lobby" id="lobby" hidden></div>
+
+  <header class="topbar">
+    <button id="menuBtn" class="icon-btn" aria-label="设置">☰</button>
+  </header>
+
+  <div class="hand-info">
+    <span id="handNo">第 1 手</span>
+    <span class="sep">·</span>
+    <span id="blindInfo">盲注 10 / 20</span>
+    <span id="roomTag" class="room-tag" hidden></span>
+  </div>
+
+  <div class="turn-banner" id="turnBanner" hidden></div>
+
+  <div class="action-bar" id="actions"></div>
+
+  <div class="raise-panel" id="raisePanel" hidden>
+    <div class="raise-head">
+      <span>加注到</span>
+      <strong id="raiseValue">0</strong>
+    </div>
+    <input id="raiseRange" type="range" min="0" max="100" value="0" step="1">
+    <div class="raise-presets">
+      <button data-preset="min">最小</button>
+      <button data-preset="half">½ 池</button>
+      <button data-preset="pot">一池</button>
+      <button data-preset="allin">全下</button>
+    </div>
+    <div class="raise-actions">
+      <button id="raiseCancel" class="ghost-btn">取消</button>
+      <button id="raiseConfirm" class="primary-btn">确认</button>
+    </div>
+  </div>
+
+  <div class="overlay" id="overlay" hidden></div>
+
+  <div class="rotate-hint">
+    <div class="rotate-phone"><span></span></div>
+    <p>请横屏游玩</p>
+    <small>把手机横过来，牌桌才放得下五个人</small>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+</div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>
