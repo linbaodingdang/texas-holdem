@@ -20,7 +20,7 @@ export class Hand {
     this.smallBlind = smallBlind;
     this.bigBlind = bigBlind;
     this.ante = Math.max(0, Math.floor(ante));
-    // 换牌：翻牌前下注结束后，每人最多换 2 张，每张 1 个大盲。
+    // 换牌：发完底牌、看牌后先换，再进入翻牌前下注，每人最多换 2 张，每张 1 个大盲。
     // 默认关闭，保证联机旧协议和已有测试不受影响；单机由房间设置显式打开。
     this.swapEnabled = !!swapEnabled;
     this.swapFee = this.bigBlind;
@@ -106,7 +106,10 @@ export class Hand {
       ? this.sbSeat
       : this.order[(this._idx(this.bbSeat) + 1) % n];
 
-    this._resolveFrom(firstToAct, true);
+    // 换牌局：先看完两张底牌再换，换完后才开始翻牌前下注。
+    // 盲注已经计入底池，换牌阶段保留当前下注额，换完后直接开下注轮。
+    if (this.swapEnabled) this._beginSwapRound();
+    else this._resolveFrom(firstToAct, true);
   }
 
   // ---------- 查询 ----------
@@ -313,9 +316,16 @@ export class Hand {
     return this.swapPass(seat);
   }
 
+  _preflopFirstToAct() {
+    const n = this.order.length;
+    return n === 2
+      ? this.sbSeat
+      : this.order[(this._idx(this.bbSeat) + 1) % n];
+  }
+
   _beginSwapRound() {
     this.phase = 'swap';
-    this._resetStreet();
+    // 这里不能重置下注圈：盲注已经下了，换完后翻牌前下注要从当前大盲额继续。
 
     const n = this.order.length;
     const dIdx = this._idx(this.dealerSeat);
@@ -357,21 +367,8 @@ export class Hand {
     this.swapDone = true;
     this.actor = null;
 
-    if (this.street === 'river') {
-      this._showdown();
-      return;
-    }
-
-    this._dealNextStreet();
-    if (this.ableToAct().length <= 1) {
-      while (this.street !== 'river') this._dealNextStreet();
-      this._showdown();
-      return;
-    }
-
-    this._resetStreet();
-    const fromSeat = this.order[(this._idx(this.dealerSeat) + 1) % this.order.length];
-    this._resolveFrom(fromSeat, true);
+    // 换牌在翻牌前下注之前，换完接回正常翻前下注，下注结束后才发翻牌。
+    this._resolveFrom(this._preflopFirstToAct(), true);
   }
 
   _reopen(raiser) {
@@ -430,13 +427,7 @@ export class Hand {
         return;
       }
 
-      // 翻牌前下注结束：先进入换牌，再发翻牌
-      if (this.street === 'preflop' && this.swapEnabled && !this.swapDone) {
-        this._beginSwapRound();
-        return;
-      }
-
-      // 本轮下注结束
+      // 换牌已经在发牌后、翻牌前下注前完成；这里只推进下注和公共牌。
       if (this.street === 'river') {
         this._showdown();
         return;

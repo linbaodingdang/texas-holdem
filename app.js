@@ -706,6 +706,13 @@ class Game {
     const h = this.hand;
     if (!h) return;
 
+    // 换牌局进入换牌阶段时底牌本来就是明牌；看完并换完后继续明牌下注，
+    // 不能因为离开换牌阶段就重新扣回背面。
+    if (h.swapEnabled && h.phase === 'swap' && this._dealt && h.order.includes(this.mySeat)) {
+      this._seenHole.add(0);
+      this._seenHole.add(1);
+    }
+
     if (h.phase !== 'swap' || h.actor !== this.mySeat) this._swapPick.clear();
     if (h.phase === 'swap') {
       this.raising = false;
@@ -890,7 +897,7 @@ class Game {
     if (h.phase === 'swap') {
       const used = h.swapUsed[h.actor] || 0;
       const who = mine ? '轮到你换牌' : `${esc(p ? p.name : '')} 正在换牌`;
-      el.innerHTML = `<span class="dot"></span>${who} · 每张 ${fmt(h.swapFee)}${used ? ' · 还可换 1 张' : ' · 最多 2 张'}${clock}`;
+      el.innerHTML = `<span class="dot"></span>${who} · 换完下注 · 每张 ${fmt(h.swapFee)}${used ? ' · 还可换 1 张' : ' · 最多 2 张'}${clock}`;
     } else {
       el.innerHTML = `<span class="dot"></span>${mine ? '轮到你 · 该你了' : `轮到 ${esc(p ? p.name : '')} 行动`}${clock}`;
     }
@@ -965,8 +972,8 @@ class Game {
     const picks = [...this._swapPick].filter((i) => i === 0 || i === 1).slice(0, opt.maxCards);
     const fee = picks.length * opt.fee;
     const guide = opt.used
-      ? '这是最后一次机会：再换最后 1 张，或直接停。'
-      : '选 1 张是分步换；选 2 张会一次换完并锁定。';
+      ? '这是最后一次机会：再换最后 1 张，或直接停。换完进入翻牌前下注。'
+      : '看完两张底牌再选：选 1 张是分步换；选 2 张会一次换完并锁定。换完进入翻牌前下注。';
     const goLabel = picks.length
       ? `${opt.used ? '再换 1 张' : `换 ${picks.length} 张`} · ${fmt(fee)}`
       : '请先选牌';
@@ -1843,7 +1850,7 @@ function showRoomSetup(game) {
         </div>
         <div class="pref-grid single">
           <div class="pref-row">
-            <div class="pref-text"><strong>换牌模式</strong><small>翻牌前下注后，每张 1 个大盲可换，最多 2 张</small></div>
+            <div class="pref-text"><strong>换牌模式</strong><small>看完两张底牌先换，再进入翻牌前下注；每张 1 个大盲，最多 2 张</small></div>
             <button class="switch${s.swapEnabled !== false ? ' on' : ''}" id="roomSwap" role="switch" aria-checked="${s.swapEnabled !== false}" aria-label="换牌模式开关"><span></span></button>
           </div>
         </div>
@@ -2113,7 +2120,7 @@ function showSettings(game, opts = {}) {
             <button class="switch${voiceEnabled() ? ' on' : ''}" id="setVoice" role="switch" aria-checked="${voiceEnabled()}" aria-label="快捷语音开关"><span></span></button>
           </div>
           <div class="pref-row">
-            <div class="pref-text"><strong>换牌模式</strong><small>下一手起生效：翻牌前下注后可付费换牌</small></div>
+            <div class="pref-text"><strong>换牌模式</strong><small>下一手起生效：看牌后先换牌，换完再进入翻牌前下注</small></div>
             <button class="switch${swapEnabled ? ' on' : ''}" id="setSwap" role="switch" aria-checked="${swapEnabled}" aria-label="换牌模式开关"><span></span></button>
           </div>
         </div>

@@ -16,8 +16,8 @@ export const EMOJIS = [
 ];
 
 export const TAUNTS = [
-  { id: 'follow', text: '跟不跟呀？给个话儿啊' },
-  { id: 'allin', text: '全下！敢不敢跟嘛？' },
+  { id: 'follow', text: '跟不跟呀？倒是给个话儿啊' },
+  { id: 'allin', text: '全下！就问你，敢不敢跟嘛？' },
   { id: 'good', text: '哎哟，这牌可真不错呀' },
   { id: 'fold', text: '听我一句劝，趁早弃了吧' },
   { id: 'thanks', text: '谢谢老板～老板大气！' },
