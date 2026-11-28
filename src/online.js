@@ -9,14 +9,14 @@
 // 断线策略：一手牌里只要有人掉线，就由新房主宣布本手作废、筹码退回，
 // 等大家回到大厅状态后再开下一手。这样不会出现"少一个人的洗牌链"。
 
-import { Hand } from './engine.js';
+import { Hand } from './engine.js?v=20261128b';
 import {
   ShuffleNode, cardPlanForOrder, commitmentOf, verifyDeal,
   bytesToHex, hexToBytes,
-} from './shuffle.js';
-import { sha256Hex } from './sha256.js';
-import { openRoom, randomToken } from './net.js';
-import { EMOJI_IDS, TAUNT_IDS } from './interact.js';
+} from './shuffle.js?v=20261128b';
+import { sha256Hex } from './sha256.js?v=20261128b';
+import { openRoom, randomToken } from './net.js?v=20261128b';
+import { EMOJI_IDS, TAUNT_IDS } from './interact.js?v=20261128b';
 
 export const SEATS = [0, 1, 2, 3, 4];
 export const TURN_MS = 45000;

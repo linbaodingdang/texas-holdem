@@ -1,4 +1,4 @@
-import { evaluateBest, rankOf, suitOf } from './cards.js';
+import { evaluateBest, rankOf, suitOf } from './cards.js?v=20261128b';
 
 // ---------------- 简易 AI ----------------
 

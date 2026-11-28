@@ -1,24 +1,24 @@
 import {
   makeDeck, shuffle, describeHand,
   RANKS, SUITS, SUIT_SYMBOL, rankOf, suitOf,
-} from './src/cards.js';
-import { Hand } from './src/engine.js';
-import { handStrength, botDecide, botSwap } from './src/ai.js';
-import { OnlineSession } from './src/online.js';
-import { makeRoomCode, inviteLink, ROOM_CODE_RE, randomToken } from './src/net.js';
+} from './src/cards.js?v=20261128b';
+import { Hand } from './src/engine.js?v=20261128b';
+import { handStrength, botDecide, botSwap } from './src/ai.js?v=20261128b';
+import { OnlineSession } from './src/online.js?v=20261128b';
+import { makeRoomCode, inviteLink, ROOM_CODE_RE, randomToken } from './src/net.js?v=20261128b';
 import {
   holeDealSteps, dealDurationMs, DEAL_MS, BOARD_MS, BOARD_TAIL_MS,
-} from './src/deal.js';
+} from './src/deal.js?v=20261128b';
 import {
   unlockSound, soundEnabled, setSoundEnabled, playDeal, playFlip,
-} from './src/sound.js';
+} from './src/sound.js?v=20261128b';
 import {
   EMOJIS, TAUNTS, EMOJI_IDS, TAUNT_IDS, emojiById, tauntById,
   canInteract, visualSeat, BUBBLE_MS, INTERACT_COOLDOWN_MS,
-} from './src/interact.js';
+} from './src/interact.js?v=20261128b';
 import {
   unlockVoice, playTaunt, voiceEnabled, setVoiceEnabled,
-} from './src/voice.js';
+} from './src/voice.js?v=20261128b';
 
 const SAVE_KEY = 'texas-holdem:v1';
 const SEATS = [0, 1, 2, 3, 4];

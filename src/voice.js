@@ -1,10 +1,12 @@
-// 8 条内置中文快捷语音 × 5 个座位声线（约 470KB），每个座位固定一条嗓音。
+// 8 条内置中文快捷语音 × 5 个座位声线（约 635KB），每个座位固定一条嗓音。
 // 播放走已经由用户第一次点击解锁的同一个 AudioContext，避免 iPhone 拦截。
 
-import { getAudioContext } from './sound.js';
-import { TAUNTS, VOICE_COUNT } from './interact.js';
+import { getAudioContext } from './sound.js?v=20261128b';
+import { TAUNTS, VOICE_COUNT } from './interact.js?v=20261128b';
 
 const VOICE_KEY = 'texas-holdem:voice';
+// 音频文件名固定，换新录音后用版本参数让手机绕过旧缓存。
+const VOICE_ASSET_VERSION = '20261128b';
 
 let enabled = loadEnabled();
 let gainNode = null;
@@ -46,7 +48,7 @@ export function setVoiceEnabled(on) {
 }
 
 function audioUrl(seat, id) {
-  return new URL(`../assets/voice/v${seat}/${id}.mp3`, import.meta.url).href;
+  return `${new URL(`../assets/voice/v${seat}/${id}.mp3`, import.meta.url).href}?v=${VOICE_ASSET_VERSION}`;
 }
 
 function ensureGain(ctx) {

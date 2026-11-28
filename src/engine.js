@@ -1,5 +1,5 @@
-import { evaluateBest } from './cards.js';
-import { settlePots } from './pot.js';
+import { evaluateBest } from './cards.js?v=20261128b';
+import { settlePots } from './pot.js?v=20261128b';
 
 const STREETS = ['preflop', 'flop', 'turn', 'river'];
 
