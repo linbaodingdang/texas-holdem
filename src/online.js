@@ -16,6 +16,7 @@ import {
 } from './shuffle.js';
 import { sha256Hex } from './sha256.js';
 import { openRoom, randomToken } from './net.js';
+import { EMOJI_IDS, TAUNT_IDS } from './interact.js';
 
 export const SEATS = [0, 1, 2, 3, 4];
 export const TURN_MS = 45000;
@@ -307,8 +308,36 @@ export class OnlineSession {
       case 'seed': return this.onSeed(msg);
       case 'abort': return this.onAbortMsg(msg);
       case 'reject': return this.onReject(msg);
+      case 'emote':
+      case 'taunt': return this.onInteractionMsg(msg, peerId);
       default: return;
     }
+  }
+
+  // ---------- 表情 / 快捷语音 ----------
+
+  sendInteraction(kind, id) {
+    if (this.closed || this.mySeat == null) return false;
+    const ids = kind === 'emote' ? EMOJI_IDS : kind === 'taunt' ? TAUNT_IDS : null;
+    if (!ids || !ids.has(id)) return false;
+    this.broadcast({
+      t: kind, handNo: this.handNo, seat: this.mySeat, id,
+    });
+    return true;
+  }
+
+  onInteractionMsg(msg, peerId) {
+    // 只接受当前这手牌、当前房间成员发的消息；座位必须和 hello 里的 clientId 对得上。
+    if (this.closed || !this.hand || msg.handNo !== this.handNo) return;
+    const seat = msg.seat;
+    if (!Number.isInteger(seat) || seat < 0 || seat >= SEATS.length) return;
+    if (seat === this.mySeat) return;
+    const ids = msg.t === 'emote' ? EMOJI_IDS : TAUNT_IDS;
+    if (typeof msg.id !== 'string' || !ids.has(msg.id)) return;
+    const info = this.peerInfo.get(peerId);
+    const s = this.seats[seat];
+    if (!info || !s || !s.clientId || s.clientId !== info.clientId) return;
+    this.game.showInteraction(seat, msg.t, msg.id, { remote: true });
   }
 
   // ---------- 开局 / 发牌 ----------
@@ -412,6 +441,7 @@ export class OnlineSession {
     this.game.mode = 'online';
     this.game.online = this;
     this.game.mySeat = this.mySeat;
+    this.game.clearInteractions();
     this.turnEndsAt = 0;
     clearTimeout(this.turnTimer);
 

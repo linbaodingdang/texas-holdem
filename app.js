@@ -11,6 +11,13 @@ import {
 import {
   unlockSound, soundEnabled, setSoundEnabled, playDeal, playFlip,
 } from './src/sound.js';
+import {
+  EMOJIS, TAUNTS, EMOJI_IDS, TAUNT_IDS, emojiById, tauntById,
+  canInteract, visualSeat, BUBBLE_MS, INTERACT_COOLDOWN_MS,
+} from './src/interact.js';
+import {
+  unlockVoice, playTaunt, voiceEnabled, setVoiceEnabled,
+} from './src/voice.js';
 
 const SAVE_KEY = 'texas-holdem:v1';
 const SEATS = [0, 1, 2, 3, 4];
@@ -18,6 +25,8 @@ const BOT_NAMES = ['小林', '阿杰', '大熊', '表姐'];
 const STREET_LABEL = { preflop: '翻牌前', flop: '翻牌', turn: '转牌', river: '河牌' };
 const NAME_RE = /^[一-龥]{1,6}$/;
 const DEFAULTS = { startStack: 2000, smallBlind: 10, bigBlind: 20, ante: 0 };
+// 接收端比发送端宽松 400ms：网络抖动不应该把合法的 2 秒间隔压成“刷屏”
+const RECEIVE_COOLDOWN_MS = INTERACT_COOLDOWN_MS - 400;
 
 let online = null;
 
@@ -188,6 +197,10 @@ class Game {
     this._dealAnim = null;
     this._boardAnimIndex = -1;
     this._flipAnim = new Set();
+    this._interactAt = 0;
+    this._seatInteractAt = new Map();
+    this._bubbles = new Map();
+    this.mutedSeats = new Set();
     this.mySeat = 0;
     this.mode = 'solo';
     this.online = null;
@@ -239,6 +252,7 @@ class Game {
     this.mode = 'solo';
     this.online = null;
     this.raising = false;
+    this.clearInteractions({ mute: true });
     this.resetPresentation();
     clearTimeout(this.botTimer);
     $('raisePanel').hidden = true;
@@ -263,6 +277,7 @@ class Game {
     this._onPresentationDone = null;
     this._resultPending = false;
     this._botPending = false;
+    this.clearInteractions();
     if (this.hand) {
       this._dealt = true;
       this._dealShown = new Map(this.hand.order.map((seat) => [seat, 2]));
@@ -401,6 +416,7 @@ class Game {
     this._dealAnim = null;
     this._boardAnimIndex = -1;
     this._flipAnim = new Set();
+    this.clearInteractions();
   }
 
   clearPresentationTimers() {
@@ -772,12 +788,21 @@ class Game {
       </div>`;
     }
 
+    const muted = this.mutedSeats.has(seat);
+    const avatar = this.online
+      ? `<button class="avatar${muted ? ' muted' : ''}" data-mute="1"
+           aria-label="${muted ? '恢复' : '单独静音'}${esc(p.name)}的快捷语音"
+           title="点一下${muted ? '恢复' : '单独静音'}他的快捷语音">${esc(p.name.slice(0, 1))}</button>`
+      : `<span class="avatar">${esc(p.name.slice(0, 1))}</span>`;
+    const muteTag = muted ? '<span class="mute-tag" aria-label="已单独静音">🔇</span>' : '';
+
     return `<div class="${cls}" data-seat="${visual}">
       ${badge}
       <div class="box">
         <div class="seat-top">
-          <span class="avatar">${esc(p.name.slice(0, 1))}</span>
+          ${avatar}
           <span class="seat-name">${esc(p.name)}</span>
+          ${muteTag}
           <span class="seat-stack">${fmt(p.stack)}</span>
         </div>
         <div class="seat-cards">${cards}</div>
@@ -1005,6 +1030,102 @@ class Game {
     }
   }
 
+  // ---------- 表情 / 快捷语音 ----------
+
+  /** 自己发一条互动。返回 false 表示没发出去（限频/无效/不在牌局中）。 */
+  interact(kind, id) {
+    const h = this.hand;
+    if (!h || h.complete) {
+      this.toast('牌局开始后才能互动');
+      return false;
+    }
+    if (kind === 'emote' ? !EMOJI_IDS.has(id) : kind === 'taunt' ? !TAUNT_IDS.has(id) : true) {
+      return false;
+    }
+    const now = Date.now();
+    if (!canInteract(this._interactAt, now)) {
+      const wait = Math.max(1, Math.ceil((INTERACT_COOLDOWN_MS - (now - this._interactAt)) / 1000));
+      this.toast(`慢一点，${wait} 秒后可再发`);
+      return false;
+    }
+    this._interactAt = now;
+    this.showInteraction(this.mySeat, kind, id);
+    if (this.online) this.online.sendInteraction(kind, id);
+    return true;
+  }
+
+  /** 在说话人的座位旁浮一个气泡；远程消息会先做一次宽松限频。 */
+  showInteraction(seat, kind, id, { remote = false } = {}) {
+    if (!Number.isInteger(seat) || seat < 0 || seat >= SEATS.length) return false;
+    const info = kind === 'emote' ? emojiById(id) : kind === 'taunt' ? tauntById(id) : null;
+    if (!info) return false;
+
+    const now = Date.now();
+    if (remote) {
+      const last = this._seatInteractAt.get(seat) || 0;
+      if (!canInteract(last, now, RECEIVE_COOLDOWN_MS)) return false;
+      this._seatInteractAt.set(seat, now);
+    }
+
+    const layer = $('interactions');
+    if (layer) {
+      const prev = this._bubbles.get(seat);
+      if (prev) {
+        clearTimeout(prev.timer);
+        prev.el.remove();
+      }
+
+      const el = document.createElement('div');
+      el.className = `bubble bubble-${kind}`;
+      el.dataset.seat = String(visualSeat(seat, this.mySeat));
+      el.setAttribute('role', 'status');
+      el.innerHTML = kind === 'emote'
+        ? `<span class="b-emoji">${esc(info.char)}</span>`
+        : `<span class="b-mic">🎙</span><span class="b-text">${esc(info.text)}</span>`;
+      layer.appendChild(el);
+
+      const timer = setTimeout(() => {
+        el.classList.add('out');
+        setTimeout(() => el.remove(), 220);
+        if (this._bubbles.get(seat)?.el === el) this._bubbles.delete(seat);
+      }, BUBBLE_MS);
+      this._bubbles.set(seat, { el, timer });
+    }
+
+    if (kind === 'taunt' && (seat === this.mySeat || !this.mutedSeats.has(seat))) {
+      playTaunt(id, seat).catch(() => { /* 没解锁或被浏览器拦截时只留文字气泡 */ });
+    }
+    return true;
+  }
+
+  toggleMute(seat) {
+    if (!this.online || seat === this.mySeat) return false;
+    if (seat == null) return false;
+    const p = this.hand?.bySeat.get(seat);
+    const name = p?.name || this.online.seats.find((s) => s.seat === seat)?.name || `座位 ${seat + 1}`;
+    if (this.mutedSeats.has(seat)) {
+      this.mutedSeats.delete(seat);
+      this.toast(`已恢复 ${name} 的语音`);
+    } else {
+      this.mutedSeats.add(seat);
+      this.toast(`已单独静音 ${name} · 表情气泡照常显示`);
+    }
+    this.render();
+    return true;
+  }
+
+  /** 清空气泡和限频记录；mute=true 时连个人静音一起清掉（换房间/回单机）。 */
+  clearInteractions({ mute = false } = {}) {
+    for (const { el, timer } of this._bubbles.values()) {
+      clearTimeout(timer);
+      el.remove();
+    }
+    this._bubbles.clear();
+    this._seatInteractAt.clear();
+    this._interactAt = 0;
+    if (mute) this.mutedSeats.clear();
+  }
+
   toast(msg) {
     const el = $('toast');
     el.textContent = msg;
@@ -1117,6 +1238,7 @@ function startOnline({ roomId, name, isCreator, settings }) {
   if (online) return;
   game.mode = 'online';
   game.pause();
+  game.clearInteractions({ mute: true });
   clearTimeout(game.botTimer);
   $('raisePanel').hidden = true;
   const clientId = clientIdFor(roomId);
@@ -1743,13 +1865,13 @@ function showShop(game) {
           <div class="shop-lines">
             <div class="shop-line">
               <span class="ico">😏</span>
-              <div><strong>互动表情包</strong><small>牌桌上甩表情，假装淡定</small></div>
-              <em>开发中</em>
+              <div><strong>互动表情包</strong><small>牌桌左上角点笑脸，8 个表情随手发</small></div>
+              <em class="ready">可用</em>
             </div>
             <div class="shop-line">
               <span class="ico">🎙</span>
-              <div><strong>快捷语音</strong><small>“加注！”“跟到底！”一键喊话</small></div>
-              <em>开发中</em>
+              <div><strong>快捷语音</strong><small>“跟不跟？”“全下！”5 种真人声线，听声辨人</small></div>
+              <em class="ready">可用</em>
             </div>
             <div class="shop-line">
               <span class="ico">🏆</span>
@@ -1777,6 +1899,59 @@ function showShop(game) {
     });
   });
   $('shopClose').addEventListener('click', () => showLobby(game));
+}
+
+function showInteractPanel(game) {
+  const h = game.hand;
+  if (!h || h.complete) {
+    game.toast('牌局开始后才能互动');
+    return;
+  }
+  const o = $('overlay');
+  o.hidden = false;
+  o.innerHTML = `
+    <div class="sheet interact-sheet">
+      <div class="sheet-head">
+        <h2>互动</h2>
+        <span class="sub">表情和快捷语音 · 每 2 秒 1 条</span>
+      </div>
+      <div class="sheet-body interact-body">
+        <div class="interact-block">
+          <div class="interact-label"><span>表情</span><small>从你的座位浮出来</small></div>
+          <div class="emoji-grid">
+            ${EMOJIS.map((e) => `<button class="emoji-btn" data-emote="${e.id}" aria-label="${e.label}">
+              <span>${e.char}</span><small>${e.label}</small>
+            </button>`).join('')}
+          </div>
+        </div>
+        <div class="interact-block">
+          <div class="interact-label"><span>快捷语音</span><small>每个座位声音不同，点一下直接播</small></div>
+          <div class="taunt-grid">
+            ${TAUNTS.map((t) => `<button class="taunt-btn" data-taunt="${t.id}" aria-label="发送语音：${t.text}">
+              <span class="t-ico">🎙</span>${t.text}
+            </button>`).join('')}
+          </div>
+        </div>
+        <div class="interact-note">点对手头像可以只静音他的语音；表情和文字气泡仍然会显示。</div>
+      </div>
+      <div class="sheet-foot">
+        <button class="ghost-btn interact-close" id="interactClose">关闭</button>
+      </div>
+    </div>
+  `;
+
+  const close = () => { o.hidden = true; };
+  o.querySelectorAll('[data-emote]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (game.interact('emote', btn.dataset.emote)) close();
+    });
+  });
+  o.querySelectorAll('[data-taunt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (game.interact('taunt', btn.dataset.taunt)) close();
+    });
+  });
+  $('interactClose').addEventListener('click', close);
 }
 
 function showSettings(game, opts = {}) {
@@ -1819,10 +1994,17 @@ function showSettings(game, opts = {}) {
           </div>
         </div>
         <div class="hint" id="setBlindHint">盲注和底注从下一手开始生效；底注填 0 表示不设底注。</div>
-        <div class="pref-row">
-          <div class="pref-text"><strong>音效</strong><small>发牌、翻牌的声音 · 立即生效</small></div>
-          <button class="switch${soundEnabled() ? ' on' : ''}" id="setSound" role="switch" aria-checked="${soundEnabled()}" aria-label="音效开关"><span></span></button>
+        <div class="pref-grid">
+          <div class="pref-row">
+            <div class="pref-text"><strong>音效</strong><small>发牌、翻牌的声音</small></div>
+            <button class="switch${soundEnabled() ? ' on' : ''}" id="setSound" role="switch" aria-checked="${soundEnabled()}" aria-label="音效开关"><span></span></button>
+          </div>
+          <div class="pref-row">
+            <div class="pref-text"><strong>快捷语音</strong><small>别人发语音时出声</small></div>
+            <button class="switch${voiceEnabled() ? ' on' : ''}" id="setVoice" role="switch" aria-checked="${voiceEnabled()}" aria-label="快捷语音开关"><span></span></button>
+          </div>
         </div>
+        <div class="pref-note">开关立即生效。联机时点对手头像，可以只静音他一个人的语音；5 个座位各有自己的声线。</div>
         <div class="danger-zone">
           <div class="danger-actions">
             <button class="ghost-btn" id="setRestart">按当前设置重开一局</button>
@@ -1879,6 +2061,13 @@ function showSettings(game, opts = {}) {
     const on = setSoundEnabled(!soundEnabled());
     soundBtn.classList.toggle('on', on);
     soundBtn.setAttribute('aria-checked', String(on));
+  });
+
+  const voiceBtn = $('setVoice');
+  voiceBtn.addEventListener('click', () => {
+    const on = setVoiceEnabled(!voiceEnabled());
+    voiceBtn.classList.toggle('on', on);
+    voiceBtn.setAttribute('aria-checked', String(on));
   });
 
   const apply = () => {
@@ -1957,10 +2146,21 @@ const game = new Game(saved);
 syncCardSkin(game.profile);
 
 // 浏览器要求先有一次用户手势才允许出声；捕获阶段保证第一次点击就解锁。
-document.addEventListener('pointerdown', () => unlockSound(), { capture: true, passive: true });
+document.addEventListener('pointerdown', () => {
+  unlockSound();
+  unlockVoice(Number.isInteger(game.mySeat) ? game.mySeat : 0);
+}, { capture: true, passive: true });
 
 // 自己座位的底牌：点一张翻一张，点提示一次翻开两张。
 $('seats').addEventListener('click', (e) => {
+  const seatEl = e.target.closest('.seat');
+  const avatar = e.target.closest('.avatar[data-mute]');
+  if (avatar && seatEl) {
+    const visual = Number(seatEl.dataset.seat);
+    const base = game.online ? game.mySeat : 0;
+    game.toggleMute((visual + base) % SEATS.length);
+    return;
+  }
   const hole = e.target.closest('.me-cards .card[data-hole]');
   if (hole) {
     game.flipMine(Number(hole.dataset.hole));
@@ -1973,6 +2173,8 @@ $('menuBtn').addEventListener('click', () => {
   if (online) showOnlineMenu(online);
   else showSettings(game, { from: 'table' });
 });
+
+$('interactBtn').addEventListener('click', () => showInteractPanel(game));
 
 $('raiseRange').addEventListener('input', (e) => game.setRaise(Number(e.target.value)));
 
