@@ -9,14 +9,14 @@
 // 断线策略：一手牌里只要有人掉线，就由新房主宣布本手作废、筹码退回，
 // 等大家回到大厅状态后再开下一手。这样不会出现"少一个人的洗牌链"。
 
-import { Hand } from './engine.js?v=20261128e';
+import { Hand } from './engine.js?v=20261128f';
 import {
   ShuffleNode, cardPlanForOrder, commitmentOf, verifyDeal,
   bytesToHex, hexToBytes,
-} from './shuffle.js?v=20261128e';
-import { sha256Hex } from './sha256.js?v=20261128e';
-import { openRoom, randomToken } from './net.js?v=20261128e';
-import { EMOJI_IDS, TAUNT_IDS } from './interact.js?v=20261128e';
+} from './shuffle.js?v=20261128f';
+import { sha256Hex } from './sha256.js?v=20261128f';
+import { openRoom, randomToken } from './net.js?v=20261128f';
+import { EMOJI_IDS, TAUNT_IDS } from './interact.js?v=20261128f';
 
 export const SEATS = [0, 1, 2, 3, 4];
 export const TURN_MS = 45000;
@@ -91,6 +91,7 @@ export class OnlineSession {
     this.clockTimer = null;
     this.stallTimer = null;
     this.leaveAbortTimer = null;
+    this.disbandTimer = null;
     this.stalled = false;
     this.cheat = null;
     this.peerInfo = new Map();
@@ -165,14 +166,26 @@ export class OnlineSession {
   }
 
   onPeerLeave(peerId) {
+    const info = this.peerInfo.get(peerId);
     this.peerInfo.delete(peerId);
+    let leftSeat = null;
     for (const [seat, id] of this.seatPeer) {
       if (id === peerId) {
         this.seatPeer.delete(seat);
-        const s = this.seats[seat];
-        if (s) s.online = false;
+        leftSeat = seat;
         break;
       }
+    }
+    // 非房主加入时可能先收到对方的 hello、后收到 lobby，此时还没有
+    // seatPeer 映射。用 hello 里的 clientId 补一次查找，否则房主掉线
+    // 会被永远当成在线，房间看起来就“还在”。
+    if (leftSeat == null && info?.clientId) {
+      const known = this.seats.find((s) => s.clientId === info.clientId);
+      if (known) leftSeat = known.seat;
+    }
+    if (leftSeat != null) {
+      const s = this.seats[leftSeat];
+      if (s) s.online = false;
     }
     this.recomputeAdmin();
 
@@ -235,6 +248,9 @@ export class OnlineSession {
     this.stacks[free.seat] = this.settings.startStack;
     this.seatPeer.set(free.seat, peerId);
     this.broadcastLobby();
+    // 对方可能在入座前就收到过我们的 hello、但因为还不知道座位而忽略了。
+    // 入座后再发一次，让它能建立 peerId ↔ clientId ↔ 座位 的对应。
+    this.sendTo({ t: 'hello', v: 1, clientId: this.clientId, name: this.myName() }, peerId);
     this.onChangeNow();
   }
 
@@ -326,6 +342,7 @@ export class OnlineSession {
       case 'holeReveal': return this.onHoleReveal(msg);
       case 'seed': return this.onSeed(msg);
       case 'abort': return this.onAbortMsg(msg);
+      case 'roomClosed': return this.onRoomClosed(msg);
       case 'reject': return this.onReject(msg);
       case 'emote':
       case 'taunt': return this.onInteractionMsg(msg, peerId);
@@ -1476,6 +1493,26 @@ export class OnlineSession {
     this.onAudit(`洗牌校验通过 · ${needed.length} 人签名`, true);
   }
 
+  // ---------- 解散房间 ----------
+
+  /** 房主主动解散：通知所有人回到大厅。普通「退出」只会转交房主。 */
+  disband() {
+    if (this.closed || !this.isAdmin) return false;
+    this.broadcast({ t: 'roomClosed', handNo: this.handNo, by: this.mySeat });
+    // 给数据通道一点时间把最后一条消息发出去，再关闭本地房间
+    clearTimeout(this.disbandTimer);
+    this.disbandTimer = setTimeout(() => this.close('房主已解散房间'), 200);
+    return true;
+  }
+
+  onRoomClosed(msg) {
+    if (this.closed) return;
+    // 不要求 msg.by 仍等于本地 adminSeat：房主断开后本地可能已经把房主
+    // 转交给别人，这条消息会晚到。只校验它来自本房间的一个有效座位。
+    if (!Number.isInteger(msg.by) || !this.seats[msg.by]?.clientId) return;
+    this.close('房主已解散房间');
+  }
+
   // ---------- 中断 ----------
 
   abort(reason = 'disconnect') {
@@ -1533,6 +1570,7 @@ export class OnlineSession {
     this.clearPrepare();
     clearTimeout(this.turnTimer);
     clearTimeout(this.leaveAbortTimer);
+    clearTimeout(this.disbandTimer);
     clearTimeout(this.stallTimer);
     clearInterval(this.clockTimer);
     try { this.net.leave(); } catch { /* ignore */ }

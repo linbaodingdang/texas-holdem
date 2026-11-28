@@ -1,24 +1,24 @@
 import {
   makeDeck, shuffle, describeHand,
   RANKS, SUITS, SUIT_SYMBOL, rankOf, suitOf,
-} from './src/cards.js?v=20261128e';
-import { Hand } from './src/engine.js?v=20261128e';
-import { handStrength, botDecide, botSwap } from './src/ai.js?v=20261128e';
-import { OnlineSession } from './src/online.js?v=20261128e';
-import { makeRoomCode, inviteLink, ROOM_CODE_RE, randomToken } from './src/net.js?v=20261128e';
+} from './src/cards.js?v=20261128f';
+import { Hand } from './src/engine.js?v=20261128f';
+import { handStrength, botDecide, botSwap } from './src/ai.js?v=20261128f';
+import { OnlineSession } from './src/online.js?v=20261128f';
+import { makeRoomCode, inviteLink, ROOM_CODE_RE, randomToken } from './src/net.js?v=20261128f';
 import {
   holeDealSteps, dealDurationMs, DEAL_MS, BOARD_MS, BOARD_TAIL_MS,
-} from './src/deal.js?v=20261128e';
+} from './src/deal.js?v=20261128f';
 import {
   unlockSound, soundEnabled, setSoundEnabled, playDeal, playFlip,
-} from './src/sound.js?v=20261128e';
+} from './src/sound.js?v=20261128f';
 import {
   EMOJIS, TAUNTS, EMOJI_IDS, TAUNT_IDS, emojiById, tauntById,
   canInteract, visualSeat, BUBBLE_MS, INTERACT_COOLDOWN_MS,
-} from './src/interact.js?v=20261128e';
+} from './src/interact.js?v=20261128f';
 import {
   unlockVoice, playTaunt, voiceEnabled, setVoiceEnabled,
-} from './src/voice.js?v=20261128e';
+} from './src/voice.js?v=20261128f';
 
 const SAVE_KEY = 'texas-holdem:v1';
 const SEATS = [0, 1, 2, 3, 4];
@@ -1577,6 +1577,13 @@ function startOnline({ roomId, name, isCreator, settings }) {
       }
     },
     onClosed: (reason) => {
+      // 被房主解散 / 被拒绝加入时，清掉联机会话回到大厅；
+      // 自己主动退出时 exitOnline 已先把 online 置空，这里不会重复处理。
+      if (online) {
+        online = null;
+        game.restoreSolo();
+        showLobby(game);
+      }
       if (reason) game.toast(reason);
     },
   });
@@ -1638,6 +1645,7 @@ function showWaitingRoom(sess) {
   }).join('');
 
   const canStart = sess.isAdmin && sess.phase === 'waiting' && sess.onlineCount >= 2;
+  const canDisband = sess.isAdmin && sess.onlineCount > 1;
   const waited = Math.max(0, Math.round((Date.now() - (sess.connectStartedAt || Date.now())) / 1000));
   const status = sess.phase === 'connecting'
     ? (sess.mySeat == null ? `正在连接房主… ${waited}s` : `正在进入房间… ${waited}s`)
@@ -1666,12 +1674,13 @@ function showWaitingRoom(sess) {
           <input id="inviteUrl" readonly value="${esc(link)}" aria-label="邀请链接">
           <button class="ghost-btn" id="copyInvite">复制</button>
         </div>
-        <div class="waiting-hint">把邀请链接发给室友，点开就能进。最多 5 人，同一 WiFi 更稳；微信内置浏览器偶尔会限制 P2P，连不上可改用系统浏览器。</div>
+        <div class="waiting-hint">把邀请链接发给室友，点开就能进。最多 5 人，同一 WiFi 更稳；微信内置浏览器偶尔会限制 P2P，连不上可改用系统浏览器。房主点「退出」只会转交房主，点「解散」才会让所有人回到大厅。</div>
       </div>
       <div class="waiting-right">
         <div class="waiting-seats">${seatHTML}</div>
         <div class="waiting-actions">
           <button class="ghost-btn" id="leaveRoom">退出</button>
+          ${canDisband ? '<button class="danger-btn" id="disbandRoom">解散</button>' : ''}
           ${connecting ? '<button class="ghost-btn" id="retryRoom">重新连接</button>' : ''}
           ${sess.phase === 'waiting' && sess.isAdmin
             ? `<button class="primary-btn" id="startRoom"${canStart ? '' : ' disabled'}>${canStart ? '开始游戏' : '至少 2 人'}</button>`
@@ -1699,6 +1708,18 @@ function showWaitingRoom(sess) {
   }
   if ($('retryRoom')) {
     $('retryRoom').addEventListener('click', () => retryOnline());
+  }
+
+  let disbandArmed = false;
+  if ($('disbandRoom')) {
+    $('disbandRoom').addEventListener('click', () => {
+      if (!disbandArmed) {
+        disbandArmed = true;
+        $('disbandRoom').textContent = '再点解散';
+        return;
+      }
+      sess.disband();
+    });
   }
 
   let armed = false;
@@ -1789,6 +1810,7 @@ function showOnlineMenu(sess) {
   }).join('');
 
   const active = sess.hand && !sess.hand.complete;
+  const canDisband = sess.isAdmin && sess.onlineCount > 1;
 
   o.innerHTML = `
     <div class="sheet">
@@ -1798,14 +1820,15 @@ function showOnlineMenu(sess) {
       </div>
       <div class="sheet-body">
         <div class="menu-lines">${rows}</div>
-        <div class="hint">联机进度不会存进单机存档；退出后回到大厅，可以继续原来的单机牌局。</div>
+        <div class="hint">联机进度不会存进单机存档；退出后回到大厅，可以继续原来的单机牌局。${canDisband ? ' 房主点「退出」只离开自己并转交房主，点「解散」才会让所有人回到大厅。' : ''}</div>
       </div>
       <div class="sheet-foot">
         <div class="form-actions">
-          <button class="ghost-btn" id="omBack">返回牌桌</button>
+          <button class="ghost-btn" id="omBack">返回</button>
           ${active && sess.isAdmin ? '<button class="ghost-btn" id="omAbort">本手作废</button>' : ''}
           ${!active && sess.canNextHand ? '<button class="primary-btn" id="omNext">开下一手</button>' : ''}
-          <button class="danger-btn" id="omLeave">退出房间</button>
+          <button class="${canDisband ? 'ghost-btn' : 'danger-btn'}" id="omLeave">退出</button>
+          ${canDisband ? '<button class="danger-btn" id="omDisband">解散</button>' : ''}
         </div>
       </div>
     </div>
@@ -1836,11 +1859,23 @@ function showOnlineMenu(sess) {
   leaveBtn.addEventListener('click', () => {
     if (!armed) {
       armed = true;
-      leaveBtn.textContent = '再点一次退出（本手作废）';
+      leaveBtn.textContent = active ? '再点一次退出（本手作废）' : '再点一次退出';
       return;
     }
     exitOnline();
   });
+
+  let disbandArmed = false;
+  if ($('omDisband')) {
+    $('omDisband').addEventListener('click', () => {
+      if (!disbandArmed) {
+        disbandArmed = true;
+        $('omDisband').textContent = '再点解散';
+        return;
+      }
+      sess.disband();
+    });
+  }
 }
 
 function showCreateRoom(game) {

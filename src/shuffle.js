@@ -13,7 +13,7 @@
 // 信任模型：作弊只能发生在"我拿到牌后谎报"，且必然在审计阶段暴露。
 // 这是室友局的合理强度，远好于"房主说了算"。
 
-import { sha256Bytes, sha256Hex, toBytes, bytesToHex } from './sha256.js?v=20261128e';
+import { sha256Bytes, sha256Hex, toBytes, bytesToHex } from './sha256.js?v=20261128f';
 
 export const DECK_SIZE = 52;
 
