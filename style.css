@@ -1419,7 +1419,7 @@ body {
   .sheet { max-height: 92vw; }
   .lobby-inner { gap: clamp(16px, 5vh, 64px); }
   .lobby h1 { font-size: clamp(28px, 7.6vw, 46px); }
-  .room-wait { width: min(340px, 44vh); gap: clamp(16px, 4.5vh, 48px); }
+  .room-wait { gap: clamp(16px, 4.5vh, 48px); }
   .waiting-code { font-size: clamp(32px, 8vw, 54px); }
 }
 
