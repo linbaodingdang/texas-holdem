@@ -5,6 +5,12 @@ import {
 import { Hand } from './src/engine.js';
 import { OnlineSession } from './src/online.js';
 import { makeRoomCode, inviteLink, ROOM_CODE_RE, randomToken } from './src/net.js';
+import {
+  holeDealSteps, dealDurationMs, DEAL_MS, BOARD_MS, BOARD_TAIL_MS,
+} from './src/deal.js';
+import {
+  unlockSound, soundEnabled, setSoundEnabled, playDeal, playFlip,
+} from './src/sound.js';
 
 const SAVE_KEY = 'texas-holdem:v1';
 const SEATS = [0, 1, 2, 3, 4];
@@ -73,13 +79,13 @@ function setCardSkin(game, id) {
   game.save();
 }
 
-function cardHTML(card, extra = '') {
+function cardHTML(card, extra = '', attrs = '') {
   if (card == null) {
     const cls = CARD_SKINS.find((s) => s.id === cardSkin)?.cls || '';
-    return `<div class="card back ${cls} ${extra}"></div>`;
+    return `<div class="card back ${cls} ${extra}" ${attrs}></div>`;
   }
   const red = suitOf(card) === 1 || suitOf(card) === 2;
-  return `<div class="card ${red ? 'red' : ''} ${extra}">
+  return `<div class="card ${red ? 'red' : ''} ${extra}" ${attrs}>
     <span class="rank">${RANKS[rankOf(card)]}</span>
     <span class="suit">${SUIT_SYMBOL[SUITS[suitOf(card)]]}</span>
   </div>`;
@@ -167,8 +173,21 @@ class Game {
     this.raiseInfo = null;
     this.raiseAmount = 0;
     this.botTimer = null;
-    this._shownHole = new Set();
-    this._shownBoard = 0;
+    this._seenHole = new Set();
+    this._dealShown = new Map();
+    this._dealt = false;
+    this._presenting = false;
+    this._boardShown = 0;
+    this._boardAnimating = false;
+    this._dealTimer = null;
+    this._boardTimer = null;
+    this._presentWaiters = [];
+    this._onPresentationDone = null;
+    this._resultPending = false;
+    this._botPending = false;
+    this._dealAnim = null;
+    this._boardAnimIndex = -1;
+    this._flipAnim = new Set();
     this.mySeat = 0;
     this.mode = 'solo';
     this.online = null;
@@ -220,8 +239,7 @@ class Game {
     this.mode = 'solo';
     this.online = null;
     this.raising = false;
-    this._shownHole = new Set();
-    this._shownBoard = 0;
+    this.resetPresentation();
     clearTimeout(this.botTimer);
     $('raisePanel').hidden = true;
   }
@@ -239,6 +257,17 @@ class Game {
 
   pause() {
     clearTimeout(this.botTimer);
+    this.clearPresentationTimers();
+    this._presenting = false;
+    this._presentWaiters = [];
+    this._onPresentationDone = null;
+    this._resultPending = false;
+    this._botPending = false;
+    if (this.hand) {
+      this._dealt = true;
+      this._dealShown = new Map(this.hand.order.map((seat) => [seat, 2]));
+      this._boardShown = this.hand.board.length;
+    }
     this.raising = false;
     $('raisePanel').hidden = true;
   }
@@ -249,6 +278,7 @@ class Game {
       return;
     }
     this.syncStacks();
+    this.skipPresentation();
     this.render();
     if (this.hand.complete) this.showResult();
     else this.scheduleBotIfNeeded();
@@ -265,8 +295,8 @@ class Game {
     }
 
     this.handNo++;
-    this._shownHole = new Set();
-    this._shownBoard = 0;
+    this._seenHole = new Set();
+    this.resetPresentation();
     this.raising = false;
     clearTimeout(this.botTimer);
 
@@ -281,8 +311,9 @@ class Game {
 
     $('overlay').hidden = true;
     this.save();
-    this.render();
-    this.scheduleBotIfNeeded();
+    this.beginPresentation({
+      onDone: () => this.scheduleBotIfNeeded(),
+    });
   }
 
   syncStacks() {
@@ -317,13 +348,18 @@ class Game {
   scheduleBotIfNeeded() {
     clearTimeout(this.botTimer);
     if (this.mode === 'online') return;
+    if (this._presenting) {
+      this._botPending = true;
+      return;
+    }
+    this._botPending = false;
     const h = this.hand;
     if (!h || h.complete) return;
     const actor = h.actor;
     if (actor == null || actor === 0) return;
 
     this.botTimer = setTimeout(() => {
-      if (this.hand !== h || h.complete || h.actor !== actor) return;
+      if (this.hand !== h || h.complete || h.actor !== actor || this._presenting) return;
       let action;
       try {
         action = botDecide(h, actor);
@@ -341,17 +377,241 @@ class Game {
     if (this.hand.complete) {
       this.syncStacks();
       this.save();
-      this.showResult();
+      this.showResultWhenReady();
       return;
     }
     this.save();
     this.scheduleBotIfNeeded();
   }
 
+  // ---------- 发牌演出 ----------
+
+  resetPresentation() {
+    this.clearPresentationTimers();
+    this._seenHole = new Set();
+    this._dealShown = new Map();
+    this._dealt = false;
+    this._presenting = false;
+    this._boardShown = 0;
+    this._boardAnimating = false;
+    this._presentWaiters = [];
+    this._onPresentationDone = null;
+    this._resultPending = false;
+    this._botPending = false;
+    this._dealAnim = null;
+    this._boardAnimIndex = -1;
+    this._flipAnim = new Set();
+  }
+
+  clearPresentationTimers() {
+    clearTimeout(this._dealTimer);
+    clearTimeout(this._boardTimer);
+    this._dealTimer = null;
+    this._boardTimer = null;
+    this._presentToken = (this._presentToken || 0) + 1;
+  }
+
+  /**
+   * 开始一手牌的演出。联机时 dealAt 是本地收到「牌已定型」后统一计算的开始时间，
+   * 避免不同手机系统时钟不一致；如果已经来晚了（重连/刷新），直接显示当前状态。
+   */
+  beginPresentation({ dealAt = 0, onDone = null } = {}) {
+    const h = this.hand;
+    this.clearPresentationTimers();
+    const token = this._presentToken;
+    this._presenting = true;
+    this._dealt = false;
+    this._boardShown = 0;
+    this._boardAnimating = false;
+    this._resultPending = false;
+    this._botPending = false;
+    this._dealShown = new Map((h ? h.order : []).map((seat) => [seat, 0]));
+    this._dealAnim = null;
+    this._boardAnimIndex = -1;
+    this._flipAnim = new Set();
+    this._onPresentationDone = onDone || null;
+    this._presentWaiters = [];
+
+    if (!h) {
+      this.finishPresentation();
+      return;
+    }
+
+    const steps = holeDealSteps(h.order, h.dealerSeat);
+    const lateBy = dealAt ? Date.now() - dealAt : -1;
+    // 整段底牌演出都应该放完了还没开始（晚加入/建牌局太慢）：不重播，直接显示现状
+    if (lateBy > dealDurationMs(steps)) {
+      this.skipPresentation();
+      if (onDone) onDone();
+      return;
+    }
+    const delay = dealAt ? Math.max(0, dealAt - Date.now()) : 0;
+    this.render();
+    this._dealTimer = setTimeout(() => this._playDeal(steps, token), delay);
+  }
+
+  /** 不重播动画，直接显示完整当前状态（续局、重连、从大厅返回） */
+  skipPresentation() {
+    this.clearPresentationTimers();
+    const h = this.hand;
+    this._presenting = false;
+    this._dealt = true;
+    this._boardShown = h ? h.board.length : 0;
+    this._boardAnimating = false;
+    this._dealAnim = null;
+    this._boardAnimIndex = -1;
+    this._dealShown = new Map((h ? h.order : []).map((seat) => [seat, 2]));
+    this._presentWaiters = [];
+    this._onPresentationDone = null;
+    this._resultPending = false;
+  }
+
+  _playDeal(steps, token) {
+    if (token !== this._presentToken || !this.hand) return;
+    let i = 0;
+    const tick = () => {
+      if (token !== this._presentToken || !this.hand) return;
+      if (i >= steps.length) {
+        this._dealAnim = null;
+        this._dealt = true;
+        this._boardShown = 0;
+        this.render();
+        this._playBoard(token);
+        return;
+      }
+      const step = steps[i++];
+      const cur = this._dealShown.get(step.seat) || 0;
+      if (step.index >= cur) this._dealShown.set(step.seat, step.index + 1);
+      this._dealAnim = { seat: step.seat, index: step.index };
+      playDeal();
+      this.render();
+      this._dealAnim = null;
+      this._dealTimer = setTimeout(tick, DEAL_MS);
+    };
+    tick();
+  }
+
+  _playBoard(token) {
+    if (token !== this._presentToken || !this.hand) return;
+    const h = this.hand;
+    const target = h.board.length;
+    if (this._boardShown >= target) {
+      this.finishPresentation();
+      return;
+    }
+    this._boardAnimating = true;
+    const step = () => {
+      if (token !== this._presentToken || !this.hand) return;
+      if (this._boardShown < target) {
+        this._boardShown++;
+        this._boardAnimIndex = this._boardShown - 1;
+        playFlip();
+        this.renderCenter(this.hand);
+        this._boardAnimIndex = -1;
+        this._boardTimer = setTimeout(step, BOARD_MS);
+      } else {
+        this._boardAnimating = false;
+        this._boardAnimIndex = -1;
+        this._boardTimer = setTimeout(() => {
+          if (token !== this._presentToken) return;
+          this.render();
+          this.finishPresentation();
+        }, BOARD_TAIL_MS);
+      }
+    };
+    step();
+  }
+
+  /** 新发了一张公共牌时，把牌面一张一张翻出来 */
+  startBoardPresentation() {
+    const h = this.hand;
+    if (!h || !this._dealt || this._presenting) return;
+    if (h.board.length <= this._boardShown) return;
+    this._presenting = true;
+    const token = ++this._presentToken;
+    this.renderBanner(h);
+    this.renderActions(h);
+    this._boardTimer = setTimeout(() => this._playBoard(token), 0);
+  }
+
+  finishPresentation() {
+    this._presenting = false;
+    this._boardAnimating = false;
+    this._dealt = true;
+    this._dealAnim = null;
+    this._boardAnimIndex = -1;
+    const cbs = this._presentWaiters.splice(0);
+    const done = this._onPresentationDone;
+    this._onPresentationDone = null;
+    this.render();
+    for (const cb of cbs) {
+      try { cb(); } catch (err) { console.warn(err); }
+    }
+    if (done) {
+      try { done(); } catch (err) { console.warn(err); }
+    }
+    if (this._resultPending) this.showResultWhenReady();
+    else this.scheduleBotIfNeeded();
+  }
+
+  /** 等演出结束再执行（联机用来推迟行动倒计时） */
+  whenPresented(cb) {
+    if (!this._presenting) {
+      try { cb(); } catch (err) { console.warn(err); }
+      return;
+    }
+    this._presentWaiters.push(cb);
+  }
+
+  showResultWhenReady() {
+    if (!this.hand) return;
+    if (this._presenting || this._boardAnimating) {
+      this._resultPending = true;
+      return;
+    }
+    this._resultPending = false;
+    this.autoRevealMine();
+    this.showResult();
+  }
+
+  autoRevealMine() {
+    const h = this.hand;
+    if (!h || !h.complete) return;
+    for (const i of [0, 1]) this._seenHole.add(i);
+  }
+
+  flipMine(index) {
+    const h = this.hand;
+    if (!h || !this._dealt) return;
+    if (index !== 0 && index !== 1) return;
+    if (this._seenHole.has(index)) return;
+    this._seenHole.add(index);
+    this._flipAnim.add(index);
+    playFlip();
+    this.render();
+  }
+
+  flipAllMine() {
+    const h = this.hand;
+    if (!h || !this._dealt) return;
+    let changed = false;
+    for (const i of [0, 1]) {
+      if (!this._seenHole.has(i)) {
+        this._seenHole.add(i);
+        this._flipAnim.add(i);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    playFlip();
+    this.render();
+  }
+
   // ---------- 玩家操作 ----------
 
   humanAction(action) {
     const h = this.hand;
+    if (this._presenting) return;
     if (this.online) {
       if (h && !h.complete && h.actor === this.mySeat) this.online.act(action);
       this.raising = false;
@@ -432,6 +692,10 @@ class Game {
     this.renderActions(h);
 
     if (!this.raising || h.actor !== this.mySeat || h.complete) $('raisePanel').hidden = true;
+    if (this._dealt && !this._presenting && h.board.length > this._boardShown) {
+      this.startBoardPresentation();
+    }
+    this._flipAnim = new Set();
   }
 
   visualOrder() {
@@ -460,33 +724,45 @@ class Game {
     else if (h.bbSeat === seat) badge = '<span class="badge blind">大盲</span>';
 
     const reveal = h.complete && !p.folded && (!this.online || this.online.cardsRevealed(seat));
+    const shownCount = this._dealt ? p.hole.length : (this._dealShown.get(seat) || 0);
     const cards = p.hole.length
       ? p.hole.map((c, i) => {
-        const key = `${seat}:${i}`;
-        const anim = this._shownHole.has(key) ? '' : 'deal';
-        this._shownHole.add(key);
-        return cardHTML(isMe || reveal ? c : null, `sm ${anim}`);
+        if (i >= shownCount) return cardHTML(null, 'sm ghost');
+        const anim = this._dealAnim && this._dealAnim.seat === seat && this._dealAnim.index === i ? 'deal' : '';
+        return cardHTML(isMe || reveal ? c : null, `sm ${anim}`.trim());
       }).join('')
       : `${cardHTML(null, 'sm ghost')}${cardHTML(null, 'sm ghost')}`;
 
     if (isMe) {
       const mine = p.hole.length
         ? p.hole.map((c, i) => {
-          const key = `me:${i}`;
-          const anim = this._shownHole.has(key) ? '' : 'deal';
-          this._shownHole.add(key);
-          return cardHTML(c, anim);
+          if (i >= shownCount) return cardHTML(null, 'ghost');
+          const anim = this._dealAnim && this._dealAnim.seat === seat && this._dealAnim.index === i ? 'deal' : '';
+          const seen = this._seenHole.has(i) || h.complete;
+          if (!seen) {
+            const attr = this._dealt ? `data-hole="${i}"` : '';
+            return cardHTML(null, `peekable ${anim}`.trim(), attr);
+          }
+          const flip = this._flipAnim.has(i) ? 'flip' : '';
+          return cardHTML(c, `${anim} ${flip}`.trim());
         }).join('')
-        : `${cardHTML(null)}${cardHTML(null)}`;
+        : `${cardHTML(null, 'ghost')}${cardHTML(null, 'ghost')}`;
       let meBadge = '';
       if (!out) {
         if (h.dealerSeat === seat) meBadge = '<em class="me-badge">庄</em>';
         else if (h.sbSeat === seat) meBadge = '<em class="me-badge blind">小盲</em>';
         else if (h.bbSeat === seat) meBadge = '<em class="me-badge blind">大盲</em>';
       }
+      const seenCount = [0, 1].filter((i) => this._seenHole.has(i)).length;
+      const hint = this._dealt && !h.complete && p.hole.length >= 2 && seenCount < 2
+        ? `<button class="peek-hint" data-peek="all">${seenCount === 0 ? '点击看牌' : '全部翻开'}</button>`
+        : '';
       return `<div class="${cls}" data-seat="${visual}">
         <div class="box">
-          <div class="me-cards">${mine}</div>
+          <div class="me-cards-wrap">
+            <div class="me-cards">${mine}</div>
+            ${hint}
+          </div>
           <div class="me-meta">
             <div class="me-name"><span>${esc(p.name)}</span>${meBadge}</div>
             <div class="me-stack">${fmt(p.stack)}</div>
@@ -523,16 +799,25 @@ class Game {
   renderCenter(h) {
     $('pot').innerHTML = `<span class="pot-label">底池</span><span class="pot-value">${fmt(h.pot)}</span>`;
 
-    const boardCards = h.board.map((c, i) => cardHTML(c, i >= this._shownBoard ? 'deal' : '')).join('');
-    const slots = h.board.length < 5 ? '<div class="card slot"></div>'.repeat(5 - h.board.length) : '';
+    const shown = Math.min(this._boardShown, h.board.length);
+    const boardCards = h.board.slice(0, shown).map((c, i) => {
+      const anim = this._boardAnimIndex === i ? 'flip' : '';
+      return cardHTML(c, anim);
+    }).join('');
+    const slots = '<div class="card slot"></div>'.repeat(5 - shown);
     $('board').innerHTML = boardCards + slots;
-    this._shownBoard = h.board.length;
 
     $('street').textContent = h.complete ? '本手结束' : (STREET_LABEL[h.street] || '');
   }
 
   renderBanner(h) {
     const el = $('turnBanner');
+    if (this._presenting) {
+      el.hidden = false;
+      el.className = 'turn-banner';
+      el.innerHTML = `<span class="dot"></span>${this._dealt ? '发公共牌…' : '发牌中…'}`;
+      return;
+    }
     if (h.complete || h.actor == null) {
       el.hidden = true;
       return;
@@ -551,6 +836,11 @@ class Game {
     el.innerHTML = '';
 
     if (h.complete) return;
+
+    if (this._presenting) {
+      el.innerHTML = `<div class="waiting"><span class="dot"></span>${this._dealt ? '正在翻公共牌…' : '正在发牌…'}</div>`;
+      return;
+    }
 
     if (this.online && !h.order.includes(this.mySeat)) {
       el.innerHTML = '<div class="waiting"><span class="dot"></span>你在观战 · 下一手才能上桌</div>';
@@ -594,6 +884,11 @@ class Game {
     const h = this.hand;
     const res = h?.result;
     if (!res) return;
+    if (this._presenting || this._boardAnimating) {
+      this._resultPending = true;
+      return;
+    }
+    this.autoRevealMine();
     if (res.type === 'abort') return this.showAbortResult(h, res);
 
     const evaluated = res.showdown?.evaluated || {};
@@ -1524,6 +1819,10 @@ function showSettings(game, opts = {}) {
           </div>
         </div>
         <div class="hint" id="setBlindHint">盲注和底注从下一手开始生效；底注填 0 表示不设底注。</div>
+        <div class="pref-row">
+          <div class="pref-text"><strong>音效</strong><small>发牌、翻牌的声音 · 立即生效</small></div>
+          <button class="switch${soundEnabled() ? ' on' : ''}" id="setSound" role="switch" aria-checked="${soundEnabled()}" aria-label="音效开关"><span></span></button>
+        </div>
         <div class="danger-zone">
           <div class="danger-actions">
             <button class="ghost-btn" id="setRestart">按当前设置重开一局</button>
@@ -1574,6 +1873,13 @@ function showSettings(game, opts = {}) {
     return !bad;
   };
   ['setStack', 'setSb', 'setBb', 'setAnte'].forEach((id) => $(id).addEventListener('input', checkBlinds));
+
+  const soundBtn = $('setSound');
+  soundBtn.addEventListener('click', () => {
+    const on = setSoundEnabled(!soundEnabled());
+    soundBtn.classList.toggle('on', on);
+    soundBtn.setAttribute('aria-checked', String(on));
+  });
 
   const apply = () => {
     if (!validate() || !checkBlinds()) return false;
@@ -1649,6 +1955,19 @@ function showSettings(game, opts = {}) {
 const saved = loadSave();
 const game = new Game(saved);
 syncCardSkin(game.profile);
+
+// 浏览器要求先有一次用户手势才允许出声；捕获阶段保证第一次点击就解锁。
+document.addEventListener('pointerdown', () => unlockSound(), { capture: true, passive: true });
+
+// 自己座位的底牌：点一张翻一张，点提示一次翻开两张。
+$('seats').addEventListener('click', (e) => {
+  const hole = e.target.closest('.me-cards .card[data-hole]');
+  if (hole) {
+    game.flipMine(Number(hole.dataset.hole));
+    return;
+  }
+  if (e.target.closest('.peek-hint')) game.flipAllMine();
+});
 
 $('menuBtn').addEventListener('click', () => {
   if (online) showOnlineMenu(online);
