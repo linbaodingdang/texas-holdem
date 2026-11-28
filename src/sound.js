@@ -47,6 +47,12 @@ export function unlockSound() {
   }
 }
 
+/** 给语音模块复用同一个 AudioContext（仍由第一次点击解锁） */
+export function getAudioContext() {
+  unlockSound();
+  return ctx;
+}
+
 function ready() {
   if (!enabled) return false;
   unlockSound();
