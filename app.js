@@ -790,7 +790,6 @@ function showLobby(game) {
 function enterTable(game) {
   $('lobby').hidden = true;
   $('overlay').hidden = true;
-  requestLandscape();
   game.resume();
 }
 
@@ -864,7 +863,6 @@ function syncOnlineUI() {
   }
 
   $('lobby').hidden = true;
-  requestLandscape();
 
   if (phase === 'dealing' && !online.hand) {
     showDealingSheet();
@@ -1407,7 +1405,6 @@ function showRoomSetup(game) {
     Object.assign(game.settings, { startStack: stack, smallBlind: sb, bigBlind: bb, ante });
     $('lobby').hidden = true;
     $('overlay').hidden = true;
-    requestLandscape();
     game.newGame();
     game.toast(`开桌 ${sb}/${bb}${ante > 0 ? ` · 底注 ${ante}` : ''} · 每人 ${fmt(stack)}`);
   });
@@ -1647,45 +1644,17 @@ function showSettings(game, opts = {}) {
   checkBlinds();
 }
 
-/** 尝试锁定横屏（只在触屏设备上做，桌面浏览器不抢全屏） */
-async function requestLandscape() {
-  if (!navigator.maxTouchPoints) return;
-  try {
-    if (!document.fullscreenElement) await document.documentElement.requestFullscreen?.();
-    await screen.orientation?.lock?.('landscape');
-  } catch { /* iOS 等不支持锁屏，靠竖屏提示兜底 */ }
-}
-
-/** 横屏提示：CSS 判断之外再监听尺寸变化，并允许锁竖屏的浏览器手动进入 */
-function setupOrientationHint() {
-  const hint = document.querySelector('.rotate-hint');
-  const continueBtn = $('rotateContinue');
-  if (!hint) return;
-  let dismissed = false;
-  const isPortrait = () => window.innerHeight > window.innerWidth;
-  const sync = () => { hint.hidden = dismissed || !isPortrait(); };
-  window.addEventListener('resize', sync, { passive: true });
-  window.addEventListener('orientationchange', sync, { passive: true });
-  screen.orientation?.addEventListener?.('change', sync);
-  window.visualViewport?.addEventListener?.('resize', sync);
-  continueBtn?.addEventListener('click', async () => {
-    dismissed = true;
-    hint.hidden = true;
-    await requestLandscape();
-    setTimeout(sync, 500);
-    if (isPortrait()) {
-      game.toast('画面还没转过来：请关闭手机「旋转锁定」，或在系统浏览器中打开');
-    }
-  });
-  sync();
-}
-
 // ---------------- 启动 ----------------
 
 const saved = loadSave();
 const game = new Game(saved);
 syncCardSkin(game.profile);
-setupOrientationHint();
+
+// 加注面板打开时让出自己的牌，避免小屏被面板盖住
+const raisePanelEl = $('raisePanel');
+new MutationObserver(() => {
+  document.body.classList.toggle('raising', !raisePanelEl.hidden);
+}).observe(raisePanelEl, { attributes: true, attributeFilter: ['hidden'] });
 
 $('menuBtn').addEventListener('click', () => {
   if (online) showOnlineMenu(online);
